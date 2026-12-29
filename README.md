@@ -1,6 +1,6 @@
 # Claude Token Counter
 
-A lightweight Go daemon and status line for Claude Code: live token and cache figures, what lost cache cost you, subagent usage, and the real session cost behind a LiteLLM gateway.
+A lightweight Go daemon and status line for Claude Code: live token and cache figures, what lost cache cost you, subagent usage, and, if you turn it on, the real session cost behind a LiteLLM gateway.
 
 <img width="1386" height="39" alt="Claude Token Counter statusline" src="docs/statusline-v2.png" />
 
@@ -10,7 +10,7 @@ A lightweight Go daemon and status line for Claude Code: live token and cache fi
 - **Subagents** running/total, with their own share of the tokens
 - **Cache misses** - how often the cache was lost, how much was sent again, and why (model switch, idle)
 - **Cache TTL countdown** - follows the 5-minute or 1-hour lifetime the session actually uses
-- **Real cost behind a LiteLLM gateway**, read from its spend records
+- **Real cost behind a LiteLLM gateway**, read from its spend records (opt-in)
 - **Incremental parsing** and in-memory state; the status line queries the daemon
 - **Auto-start and auto-stop** of the daemon
 - **HTTP API** and a **transcript analyzer** script
@@ -20,8 +20,8 @@ A lightweight Go daemon and status line for Claude Code: live token and cache fi
 | Setup | Tokens and cache | Cost shown |
 |---|---|---|
 | Anthropic API or subscription | yes | Claude Code's figure |
-| LiteLLM gateway, key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` | yes | the gateway's record, `ᵍʷ` |
-| LiteLLM gateway, key from `apiKeyHelper` wrapped with `key-tap` | yes | the gateway's record, `ᵍʷ` |
+| LiteLLM gateway, key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` | yes | the gateway's record, `ᵍʷ`, [when turned on](#gateway-access-is-opt-in) |
+| LiteLLM gateway, key from `apiKeyHelper` wrapped with `key-tap` | yes | the gateway's record, `ᵍʷ`, [when turned on](#gateway-access-is-opt-in) |
 | LiteLLM gateway, key from a plain `apiKeyHelper` | yes | Claude Code's figure; `~…ᵉ` with non-Claude models |
 | Other gateways | yes | Claude Code's figure; `~…ᵉ` with non-Claude models |
 
@@ -164,8 +164,10 @@ curl http://localhost:7777/shutdown
                               Starts at 64KB and grows on demand up to this limit.
 --log-level <level>            Log level: info, silent (default: info)
 --pid-file <path>              PID file path (default: ~/.claude/token-tracker.pid)
---cost <gateway|estimate>      estimate: never read spend records (default: gateway)
---prices <on|off>              off: never read the gateway's price list (default: on)
+--cost <gateway|estimate>      For sessions that say nothing: gateway reads their spend
+                              records (default: estimate)
+--prices                       For sessions that say nothing: read the gateway's price
+                              list (default: not read)
 ```
 
 ## API
@@ -348,7 +350,7 @@ Net efficiency is `(cache_read - cache_create) / (input + cache_read) * 100`. Un
 
 ## Cost behind an LLM gateway
 
-With a LiteLLM gateway the daemon reads the session's own spend from `/spend/logs/v2`, using the key the session already uses; an ordinary virtual key may read its own rows. A key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` needs no configuration.
+With a LiteLLM gateway, and [only when you turn it on](#gateway-access-is-opt-in), the daemon reads the session's own spend from `/spend/logs/v2`, using the key the session already uses; an ordinary virtual key may read its own rows. With a key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` nothing else is needed.
 
 - The status line hands the gateway URL, key and proxy to the daemon over a private socket (`~/.claude/token-tracker.sock`, mode 0600), never over the TCP port. The key is kept in memory only.
 - If lookups fail for 3 minutes (an expired key, no network), the cost becomes `~…ᵉ`: the last record plus what Claude Code has added since. It returns to `ᵍʷ` at the next successful lookup.
@@ -360,29 +362,36 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 
 `⏳` after the cost means a first count or a catch-up is still running; the figure beside it is not the gateway's total yet.
 
-### Turning gateway lookups off
+### Gateway access is opt-in
 
-Two independent switches. Each can be set for one session or for all of them:
-
-| What it stops | For one session (environment) | For every session (`~/.claude/token-tracker.json`) |
-|---|---|---|
-| Reading the session's spend records | `TOKEN_TRACKER_COST=estimate` | `"cost": "estimate"` |
-| Reading the gateway's price list | `TOKEN_TRACKER_PRICES=off` | `"prices": "off"` |
-
-```bash
-TOKEN_TRACKER_COST=estimate TOKEN_TRACKER_PRICES=off claude
-```
+The tracker asks the gateway for nothing until you say so. To turn it on for every session, either add the flags to the status line command in `~/.claude/settings.json`:
 
 ```json
-{ "cost": "estimate", "prices": "off" }
+{ "statusLine": { "type": "command", "command": "~/.claude/statusline.mjs --cost gateway --prices", "refreshInterval": 10 } }
 ```
 
-- The daemon also takes `--cost estimate` and `--prices off`. They hold for every session it serves and no session can turn them back on. They apply only to a daemon you start yourself: the status line starts it without them, so after an idle shutdown they are gone unless you add `--idle-timeout never`. Stop the running daemon first, and keep the default port, which the status line uses. For a lasting choice use the file.
-- The session's variable wins over the file, so one session can turn a switch back on (`TOKEN_TRACKER_COST=gateway`, `TOKEN_TRACKER_PRICES=on`).
+or create `~/.claude/token-tracker.json`:
+
+```json
+{ "cost": "gateway", "prices": true }
+```
+
+If both are there, the command's flags win over the file.
+
+| What it allows | In the file | For one session (environment) |
+|---|---|---|
+| Reading the session's spend records, for the `ᵍʷ` figure | `"cost": "gateway"` (default `"estimate"`) | `TOKEN_TRACKER_COST=gateway` or `estimate` |
+| Reading the gateway's price list, for priced estimates | `"prices": true` (default `false`) | `TOKEN_TRACKER_PRICES=true` or `false` |
+
+- The session's variable wins over the command's flags and the file, so one session can opt out, or in:
+  ```bash
+  TOKEN_TRACKER_COST=estimate TOKEN_TRACKER_PRICES=false claude
+  ```
 - With both off the daemon makes no request to the gateway for that session.
-- A file that is not valid JSON turns both off.
-- Set the variables in the shell that starts Claude Code. A value under `env` in Claude Code's `settings.json` overrides the shell, so use the file above for a global choice.
+- A file that is not valid JSON, or a value that is not understood, counts as off.
+- Set the variables in the shell that starts Claude Code. A value under `env` in Claude Code's `settings.json` overrides the shell, so use the file for a choice you want to override per session.
 - Without the price list nothing is priced: a session with non-Claude models shows Claude Code's figure as `~…ᵉ`, and a session the gateway has only part of is marked but not filled.
+- The daemon itself also takes `--cost gateway` and `--prices`, for sessions that say nothing. The status line starts the daemon without them, so they only last as long as a daemon you started yourself; use the command or the file for a lasting choice.
 
 ### Estimates
 
@@ -390,7 +399,7 @@ TOKEN_TRACKER_COST=estimate TOKEN_TRACKER_PRICES=off claude
 |---|---|
 | Lookups have failed for 3 minutes | the last gateway figure plus what Claude Code has added since |
 | The gateway has only part of the session: replies in the transcript are more than an hour older than its oldest record | the gateway's records plus those replies priced at its rates. This happens when the gateway has deleted old spend logs, when a key can only see its own requests, or when the session started on another endpoint. It is closer than the records alone, but still low |
-| No gateway figure and a non-Claude model was used (opted out, or the key cannot read spend), and the price list may be read | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
+| No gateway figure and a non-Claude model was used (not turned on, or the key cannot read spend), and the price list may be read | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
 | Same, but the rates are not available | Claude Code's figure, which can be several times too high |
 
 A priced estimate **reads low**: some calls Claude Code makes are billed but not written to the transcript, such as the model call behind a web search, background calls and the auto-mode classifier for non-Claude models. In test sessions that was 5% to 20% of the cost.

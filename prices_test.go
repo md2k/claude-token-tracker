@@ -165,20 +165,27 @@ func TestPruneFollowsTranscripts(t *testing.T) {
 	}
 }
 
-// Both switches off: the gateway is not asked anything. Price list off alone: no
-// price request, and nothing is priced.
+// Reading is opt-in: nothing is asked unless the session or a daemon flag says
+// so, and what the session says wins over the flag.
 func TestTokensHandlerSwitches(t *testing.T) {
+	cost := func(v string) map[string]string { return map[string]string{"X-Cost-Mode": v} }
 	for name, tc := range map[string]struct {
-		headers      map[string]string
-		spend, price bool
-		state        string
+		flagSpend, flagPrices bool
+		headers               map[string]string
+		spend, price          bool
+		state                 string
 	}{
-		"both off":   {map[string]string{"X-Cost-Mode": "estimate", "X-Price-List": "off"}, false, false, gwOff},
-		"prices off": {map[string]string{"X-Price-List": "off"}, true, false, gwOK},
-		"spend off":  {map[string]string{"X-Cost-Mode": "estimate"}, false, true, gwOff},
+		"nothing said":                    {false, false, nil, false, false, gwOff},
+		"session opts in to spend":        {false, false, cost("gateway"), true, false, gwOK},
+		"session opts in to prices":       {false, false, map[string]string{"X-Price-List": "on"}, false, true, gwOff},
+		"flags opt in":                    {true, true, nil, true, true, gwOK},
+		"session opts out of both":        {true, true, map[string]string{"X-Cost-Mode": "estimate", "X-Price-List": "off"}, false, false, gwOff},
+		"session opts out of the spend":   {true, true, cost("estimate"), false, true, gwOff},
+		"an unknown word changes nothing": {false, false, cost("yes please"), false, false, gwOff},
 	} {
 		t.Run(name, func(t *testing.T) {
 			setupTestDaemon(t)
+			daemon.config.Spend, daemon.config.Prices = tc.flagSpend, tc.flagPrices
 			var spend, priced atomic.Int32
 			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasPrefix(r.URL.Path, "/spend/") {
@@ -211,24 +218,5 @@ func TestTokensHandlerSwitches(t *testing.T) {
 				t.Error("priced without the price list")
 			}
 		})
-	}
-}
-
-// A daemon flag holds even for a session that asks for the gateway.
-func TestDaemonSwitchesWinOverSession(t *testing.T) {
-	setupTestDaemon(t)
-	daemon.config.NoSpend, daemon.config.NoPrices = true, true
-	var requests atomic.Int32
-	gw := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
-	defer gw.Close()
-	path := writeTranscript(t, "sess-flag",
-		assistantLine("m1", deepseekRouterID, time.Now().UTC().Format(time.RFC3339), 1, 1, 1))
-	var reply map[string]any
-	for i := 0; i < 10; i++ {
-		reply = getTokens(t, path, map[string]string{"X-Gateway-Base-Url": gw.URL, "X-Gateway-Key": "sk-secret"})
-		time.Sleep(20 * time.Millisecond)
-	}
-	if requests.Load() != 0 || gatewayOf(t, reply)["state"] != gwOff {
-		t.Errorf("requests %d, state %v; want none and off", requests.Load(), gatewayOf(t, reply)["state"])
 	}
 }

@@ -87,8 +87,8 @@ type Config struct {
 	PIDFile                   string
 	NeverTimeout              bool
 	NeverIdleStop             bool
-	NoSpend                   bool // --cost estimate: never read spend records
-	NoPrices                  bool // --prices off: never read the price list
+	Spend                     bool // --cost gateway: read spend records for sessions that say nothing
+	Prices                    bool // --prices: the same for the gateway's price list
 }
 
 // Daemon manages all session trackers
@@ -188,18 +188,21 @@ func parseFlags() Config {
 	logLevel := flag.String("log-level", "info", "Log level (info, silent)")
 	pidFile := flag.String("pid-file", "", "PID file path (default: ~/.claude/token-tracker.pid)")
 
-	cost := flag.String("cost", "gateway", "gateway, or estimate to never read spend records (all sessions)")
-	prices := flag.String("prices", "on", "on, or off to never read the gateway's price list (all sessions)")
+	// Reading from the gateway is opt-in: by the session, the config file the
+	// status line reads, or these flags.
+	cost := flag.String("cost", "estimate", "for sessions that say nothing: estimate, or gateway to read their spend records")
+	prices := flag.Bool("prices", false, "for sessions that say nothing: read the gateway's price list")
 
 	flag.Parse()
 
-	// A mistyped switch must not leave the gateway being read without a word.
+	// A mistyped switch must not pass unnoticed. "--prices false" would leave
+	// "false" over and switch the list on.
 	if *cost != "gateway" && *cost != "estimate" {
 		fmt.Fprintf(os.Stderr, "Invalid --cost %q: use gateway or estimate\n", *cost)
 		os.Exit(2)
 	}
-	if *prices != "on" && *prices != "off" {
-		fmt.Fprintf(os.Stderr, "Invalid --prices %q: use on or off\n", *prices)
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Unexpected argument %q (write --prices or --prices=false)\n", flag.Arg(0))
 		os.Exit(2)
 	}
 
@@ -265,8 +268,8 @@ func parseFlags() Config {
 		PIDFile:                   pidPath,
 		NeverTimeout:              neverTimeout,
 		NeverIdleStop:             neverIdleStop,
-		NoSpend:                   *cost == "estimate",
-		NoPrices:                  *prices == "off",
+		Spend:                     *cost == "gateway",
+		Prices:                    *prices,
 	}
 }
 
@@ -359,9 +362,22 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 			}
 		}
 		tracker.gw.configure(base, key, proxy)
-		// Off by a daemon flag holds for every session; a session can only add to it.
-		tracker.gw.setOff(daemon.config.NoSpend || r.Header.Get("X-Cost-Mode") == "estimate")
-		tracker.gw.setNoPrices(daemon.config.NoPrices || r.Header.Get("X-Price-List") == "off")
+		// What the session says wins; the daemon's flags cover those that say nothing.
+		spend, prices := daemon.config.Spend, daemon.config.Prices
+		switch r.Header.Get("X-Cost-Mode") {
+		case "gateway":
+			spend = true
+		case "estimate":
+			spend = false
+		}
+		switch r.Header.Get("X-Price-List") {
+		case "on":
+			prices = true
+		case "off":
+			prices = false
+		}
+		tracker.gw.setOff(!spend)
+		tracker.gw.setNoPrices(!prices)
 		if usd, err := strconv.ParseFloat(r.Header.Get("X-Claude-Cost"), 64); err == nil {
 			tracker.gw.reportClaudeCost(usd)
 		}

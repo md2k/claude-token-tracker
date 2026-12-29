@@ -19,7 +19,7 @@ func setupTestDaemon(t *testing.T) {
 	t.Helper()
 	oldDaemon, oldLogger := daemon, logger
 	daemon = &Daemon{
-		config:   Config{MaxScanBufferSize: 1 << 20, CacheDropThreshold: 1000, CacheRebuildAlertDuration: time.Minute},
+		config:   Config{MaxScanBufferSize: 1 << 20, CacheDropThreshold: 1000, CacheRebuildAlertDuration: time.Minute, Spend: true, Prices: true},
 		sessions: make(map[string]*SessionTracker),
 	}
 	logger = log.New(io.Discard, "", 0)

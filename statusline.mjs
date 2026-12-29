@@ -48,7 +48,7 @@ const PATH_MAX_LENGTH = 40;
 const PATH_SHORTEN_STRATEGY = true;
 const BRANCH_MAX_LENGTH = 32;    // longer branch names keep their start and end
 
-// Settings for every session: { "cost": "estimate", "prices": "off" }
+// Settings for every session: { "cost": "gateway", "prices": true }
 const CONFIG_PATH = join(homedir(), '.claude', 'token-tracker.json');
 
 // Cache TTL Countdown Configuration
@@ -121,29 +121,41 @@ function proxyFor(url) {
 // session's spend. With apiKeyHelper the key is not in the environment: the
 // daemon then has it from key-tap, filed under this Claude Code process.
 // Nothing for a direct Anthropic connection.
-// What the tracker may ask the gateway for. The session's variable wins over the
-// file, which applies to every session. A file that is not valid JSON turns
-// both off: it is there to restrict.
+// The same settings as arguments of the statusLine command: --cost gateway --prices
+function commandSettings(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const [name, inline] = argv[i].split(/=(.*)/s);
+    if (name === '--cost') out.cost = inline ?? argv[++i] ?? '';
+    else if (name === '--prices') {
+      out.prices = inline ?? (/^(true|false|on|off|1|0)$/i.test(argv[i + 1] ?? '') ? argv[++i] : 'true');
+    }
+  }
+  return out;
+}
+
+// What this session, or else the command's arguments, or else the file, says the
+// tracker may ask the gateway for.
+// Undefined when none of them says anything: the daemon then decides, and it reads
+// nothing unless it was started with flags. A file that is not valid JSON, or a
+// word that is not understood, counts as "no".
 function gatewaySettings() {
   let file = {};
   if (existsSync(CONFIG_PATH)) {
     try {
       file = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8')) ?? {};
     } catch {
-      file = { cost: 'estimate', prices: 'off' };
+      file = { cost: 'estimate', prices: false };
     }
   }
-  const allowed = (values) => {
-    for (const value of values) {
-      const word = String(value ?? '').trim().toLowerCase();
-      if (['estimate', 'off', 'false', '0'].includes(word)) return false;
-      if (['gateway', 'on', 'true', '1'].includes(word)) return true;
-    }
-    return true;
+  const choose = (yes, ...values) => {
+    const value = values.find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    return value === undefined ? undefined : yes.includes(String(value).trim().toLowerCase());
   };
+  const args = commandSettings(process.argv.slice(2));
   return {
-    spend: allowed([process.env.TOKEN_TRACKER_COST, file.cost]),
-    prices: allowed([process.env.TOKEN_TRACKER_PRICES, file.prices])
+    spend: choose(['gateway'], process.env.TOKEN_TRACKER_COST, args.cost, file.cost),
+    prices: choose(['true', '1', 'on'], process.env.TOKEN_TRACKER_PRICES, args.prices, file.prices)
   };
 }
 
@@ -158,8 +170,8 @@ function gatewayHeaders() {
     return {
       'X-Gateway-Base-Url': base,
       'X-Claude-Cost': String(cost),
-      ...(!may.spend && { 'X-Cost-Mode': 'estimate' }),
-      ...(!may.prices && { 'X-Price-List': 'off' }),
+      ...(may.spend !== undefined && { 'X-Cost-Mode': may.spend ? 'gateway' : 'estimate' }),
+      ...(may.prices !== undefined && { 'X-Price-List': may.prices ? 'on' : 'off' }),
       ...(key && { 'X-Gateway-Key': key }),
       ...(process.env.CLAUDE_PID && { 'X-Claude-Pid': process.env.CLAUDE_PID }),
       ...(proxy && { 'X-Gateway-Proxy': proxy })
