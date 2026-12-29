@@ -213,3 +213,22 @@ func TestTokensHandlerSwitches(t *testing.T) {
 		})
 	}
 }
+
+// A daemon flag holds even for a session that asks for the gateway.
+func TestDaemonSwitchesWinOverSession(t *testing.T) {
+	setupTestDaemon(t)
+	daemon.config.NoSpend, daemon.config.NoPrices = true, true
+	var requests atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer gw.Close()
+	path := writeTranscript(t, "sess-flag",
+		assistantLine("m1", deepseekRouterID, time.Now().UTC().Format(time.RFC3339), 1, 1, 1))
+	var reply map[string]any
+	for i := 0; i < 10; i++ {
+		reply = getTokens(t, path, map[string]string{"X-Gateway-Base-Url": gw.URL, "X-Gateway-Key": "sk-secret"})
+		time.Sleep(20 * time.Millisecond)
+	}
+	if requests.Load() != 0 || gatewayOf(t, reply)["state"] != gwOff {
+		t.Errorf("requests %d, state %v; want none and off", requests.Load(), gatewayOf(t, reply)["state"])
+	}
+}

@@ -87,6 +87,8 @@ type Config struct {
 	PIDFile                   string
 	NeverTimeout              bool
 	NeverIdleStop             bool
+	NoSpend                   bool // --cost estimate: never read spend records
+	NoPrices                  bool // --prices off: never read the price list
 }
 
 // Daemon manages all session trackers
@@ -186,7 +188,20 @@ func parseFlags() Config {
 	logLevel := flag.String("log-level", "info", "Log level (info, silent)")
 	pidFile := flag.String("pid-file", "", "PID file path (default: ~/.claude/token-tracker.pid)")
 
+	cost := flag.String("cost", "gateway", "gateway, or estimate to never read spend records (all sessions)")
+	prices := flag.String("prices", "on", "on, or off to never read the gateway's price list (all sessions)")
+
 	flag.Parse()
+
+	// A mistyped switch must not leave the gateway being read without a word.
+	if *cost != "gateway" && *cost != "estimate" {
+		fmt.Fprintf(os.Stderr, "Invalid --cost %q: use gateway or estimate\n", *cost)
+		os.Exit(2)
+	}
+	if *prices != "on" && *prices != "off" {
+		fmt.Fprintf(os.Stderr, "Invalid --prices %q: use on or off\n", *prices)
+		os.Exit(2)
+	}
 
 	// Parse session timeout
 	var timeout time.Duration
@@ -250,6 +265,8 @@ func parseFlags() Config {
 		PIDFile:                   pidPath,
 		NeverTimeout:              neverTimeout,
 		NeverIdleStop:             neverIdleStop,
+		NoSpend:                   *cost == "estimate",
+		NoPrices:                  *prices == "off",
 	}
 }
 
@@ -342,8 +359,9 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 			}
 		}
 		tracker.gw.configure(base, key, proxy)
-		tracker.gw.setOff(r.Header.Get("X-Cost-Mode") == "estimate")
-		tracker.gw.setNoPrices(r.Header.Get("X-Price-List") == "off")
+		// Off by a daemon flag holds for every session; a session can only add to it.
+		tracker.gw.setOff(daemon.config.NoSpend || r.Header.Get("X-Cost-Mode") == "estimate")
+		tracker.gw.setNoPrices(daemon.config.NoPrices || r.Header.Get("X-Price-List") == "off")
 		if usd, err := strconv.ParseFloat(r.Header.Get("X-Claude-Cost"), 64); err == nil {
 			tracker.gw.reportClaudeCost(usd)
 		}

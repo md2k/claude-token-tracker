@@ -164,6 +164,8 @@ curl http://localhost:7777/shutdown
                               Starts at 64KB and grows on demand up to this limit.
 --log-level <level>            Log level: info, silent (default: info)
 --pid-file <path>              PID file path (default: ~/.claude/token-tracker.pid)
+--cost <gateway|estimate>      estimate: never read spend records (default: gateway)
+--prices <on|off>              off: never read the gateway's price list (default: on)
 ```
 
 ## API
@@ -375,6 +377,7 @@ TOKEN_TRACKER_COST=estimate TOKEN_TRACKER_PRICES=off claude
 { "cost": "estimate", "prices": "off" }
 ```
 
+- The daemon also takes `--cost estimate` and `--prices off`. They hold for every session it serves and no session can turn them back on. They apply only to a daemon you start yourself: the status line starts it without them, so after an idle shutdown they are gone unless you add `--idle-timeout never`. Stop the running daemon first, and keep the default port, which the status line uses. For a lasting choice use the file.
 - The session's variable wins over the file, so one session can turn a switch back on (`TOKEN_TRACKER_COST=gateway`, `TOKEN_TRACKER_PRICES=on`).
 - With both off the daemon makes no request to the gateway for that session.
 - A file that is not valid JSON turns both off.
