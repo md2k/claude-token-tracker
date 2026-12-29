@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,7 @@ type SessionTracker struct {
 	nonAnthropicSeen       bool            // some message was served by a non-Claude model
 	gw                     gatewayState    // what the session's gateway recorded as spend
 	records                []usageRecord   // per reply, for pricing the session here
+	active                 spans           // when the main and subagent transcripts show work
 	readOffset             int64           // end of the last complete line read from the transcript
 	cacheTTL               int             // seconds, from the latest cache write in the main transcript
 	subMu                  sync.Mutex      // serializes subagent scans, guards subFiles
@@ -348,6 +350,7 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		tracker.mu.RLock()
 		firstTimestamp := tracker.firstTimestamp
 		lastMod := tracker.lastModTime
+		active := slices.Clone(tracker.active)
 		tracker.mu.RUnlock()
 		if mod := tracker.subagentsLastMod(); mod.After(lastMod) {
 			lastMod = mod // a working subagent spends while the main transcript is still
@@ -355,7 +358,7 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		// Without a first timestamp nothing was spent yet, and a saved total
 		// counted from a guessed start would stay wrong.
 		if !firstTimestamp.IsZero() {
-			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpendFor(path))
+			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpendFor(path, active))
 		}
 	}
 	gatewayCost := tracker.gw.snapshot()
@@ -453,12 +456,12 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 }
 
 // gatewaySpendFor looks up the session whose transcript is at path.
-func gatewaySpendFor(path string) spendFetcher {
+func gatewaySpendFor(path string, active spans) spendFetcher {
 	return func(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
 		client := newGatewayClient(proxy)
 		defer client.CloseIdleConnections()
 		store := spendStore{dir: spendDir(daemon.config.PIDFile), transcript: path}
-		return fetchGatewaySpend(client, store, base, key, sessionID, from, to)
+		return fetchGatewaySpend(client, store, base, key, sessionID, from, to, active)
 	}
 }
 
@@ -662,6 +665,14 @@ func (t *SessionTracker) parseFile() error {
 // applyLine adds one transcript line to the session. Subagent lines count towards
 // the totals only: the cache events and countdown describe the main conversation.
 func (t *SessionTracker) applyLine(line string, sub bool) {
+	// A time ahead of this clock is not the session working (a tool result can
+	// carry any date), and must not move a saved checkpoint past rows to come.
+	if at, ok := lineTime(line); ok && at.Before(time.Now().Add(5*time.Minute)) {
+		t.mu.Lock()
+		t.active = t.active.add(at)
+		t.mu.Unlock()
+	}
+
 	if !strings.Contains(line, `"usage"`) {
 		return
 	}

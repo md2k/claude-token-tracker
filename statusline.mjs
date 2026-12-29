@@ -180,6 +180,7 @@ let cacheEvent = '';
 let gatewayUsd = null;        // what the gateway recorded for this session, when it can say
 let gatewayEstimate = null;   // last recorded figure plus what Claude Code added since
 let pricedEstimate = null;    // the transcript priced at the gateway's rates
+let gatewayCounting = false;  // a first count or a catch-up is still running
 let nonAnthropicSeen = false; // Claude Code has no price for other providers' models
 let cacheLastReadTimestamp = 0;
 let cacheTTLOffset = 20;
@@ -239,6 +240,7 @@ if (transcriptPath) {
     webFetchCount = tokens.web_fetch_count || 0;
     cacheEvent = tokens.cache_event || '';
     const gatewayCost = tokens.gateway_cost;
+    gatewayCounting = gatewayCost?.counting || false;
     if (gatewayCost?.rows > 0) {
       if (gatewayCost.state === 'ok') gatewayUsd = gatewayCost.usd;
       // Lookups have failed for a while: estimate rather than show an old figure as current
@@ -412,11 +414,12 @@ if (agentName) line1Parts.push(`${esc('38;5;141')}🤖 ${agentName}${reset}`);
 // record plus Claude Code's growth since. With non-Claude models and no record,
 // the transcript priced at the gateway's rates. Otherwise Claude Code's figure,
 // marked "~…ᵉ" once a non-Claude model was used, since it can be several times off.
-line1Parts.push(gatewayUsd !== null
+const counting = gatewayCounting ? ' ⏳' : '';
+line1Parts.push((gatewayUsd !== null
   ? `${esc('38;5;226')}$${gatewayUsd.toFixed(4)}ᵍʷ${reset}`
   : gatewayEstimate !== null || (nonAnthropicSeen && pricedEstimate !== null)
     ? `${esc('38;5;226')}~$${(gatewayEstimate ?? pricedEstimate).toFixed(4)}ᵉ${reset}`
-    : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
+    : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`) + counting);
 
 // Session ID — always present, full length
 line1Parts.push(sessionId

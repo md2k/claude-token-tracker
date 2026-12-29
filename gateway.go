@@ -32,6 +32,7 @@ const (
 	gwSettle             = 10 * time.Second // spend rows land a few seconds after the reply
 	gwUnavailableBackoff = 10 * time.Minute // after a refusal, and the longest wait after failures
 	gwStaleAfter         = 3 * time.Minute  // of failed lookups before a figure counts as old
+	gwSlowLookup         = 5 * time.Second  // a lookup running longer than this is catching up
 	gwFetchTimeout       = 30 * time.Second // for one page
 	gwMaxBody            = 64 << 20         // bytes read from one page of spend rows
 	gwPageSize           = 500
@@ -47,6 +48,8 @@ type GatewayCost struct {
 	// Claude Code's own figure when that fetch started: what it has added since
 	// is the estimate of the spend that could not be looked up.
 	ClaudeCostAt float64 `json:"claude_cost_at"`
+	// A first count, or catching up after a pause, is still running.
+	Counting bool `json:"counting,omitempty"`
 }
 
 // gatewayError means the gateway answered, but not with a spend listing.
@@ -91,6 +94,7 @@ type spendRow struct {
 	SessionID string  `json:"session_id"`
 	RequestID string  `json:"request_id"`
 	StartTime string  `json:"startTime"`
+	EndTime   string  `json:"endTime"`
 	Spend     float64 `json:"spend"`
 	started   time.Time
 }
@@ -242,6 +246,7 @@ func (g *gatewayState) snapshotAt(now time.Time) GatewayCost {
 	if c.State == gwOK && !g.failingSince.IsZero() && now.Sub(g.failingSince) >= gwStaleAfter {
 		c.State = gwStale
 	}
+	c.Counting = g.inFlight && (c.State == gwPending || now.Sub(g.lastStart) >= gwSlowLookup)
 	return c
 }
 

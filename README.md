@@ -220,7 +220,7 @@ curl http://localhost:7777/shutdown
   - `cache_ttl_seconds`: Lifetime of the latest cache write (300 or 3600, 0 if none)
   - `subagents_running`, `subagents_total`: Subagents of this session
   - `model`, `model_anthropic`: Model of the latest main-conversation message
-  - `gateway_cost`: `{state, usd, rows, as_of}`, state one of `none`, `pending`, `ok`, `stale`, `unavailable`, `off`. Filled only through the private socket
+  - `gateway_cost`: `{state, usd, rows, as_of, claude_cost_at, counting}`, state one of `none`, `pending`, `ok`, `stale`, `unavailable`, `off`. Filled only through the private socket
   - `estimate`: `{state, usd}`, the transcript priced at the gateway's rates; `ok` or `none`
   - `subagents_input_tokens`, `subagents_output_tokens`, `subagents_cache_read`, `subagents_cache_create`: the subagents' share of the totals
   - `invalidation_count`: Number of cache invalidations detected (drops ≥ 10k tokens)
@@ -278,6 +278,7 @@ Sonnet 5.6     │ 1m ctx   │ 🤖 0/2: ⚡5.1m 299.5k↓ 56.3k↑ᵈ │ $18.
 | Marker | Meaning |
 |---|---|
 | `ᵈ` | Read from the transcript by the daemon |
+| `⏳` | The gateway total is still being counted |
 | `ᵍʷ` | Cost recorded by the gateway (fetched by the daemon) |
 | `~…ᵉ` | **Estimate**: there is no current gateway figure. See [Estimates](#estimates) |
 | none | Passed on from Claude Code as is |
@@ -351,9 +352,11 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 - If lookups fail for 3 minutes (an expired key, no network), the cost becomes `~…ᵉ`: the last record plus what Claude Code has added since. It returns to `ᵍʷ` at the next successful lookup.
 - The daemon is started with `HOME`, `PATH` and the `SSL_CERT_*` variables only.
 - The figure lags by up to half a minute.
-- Long sessions stay cheap to look up. The daemon saves the total up to a checkpoint in `~/.claude/token-tracker-spend/` (no key is stored) and asks only for rows that started after it, reading the last 15 minutes again because rows arrive late. The first count of an old session goes day by day and carries on where it stopped. A file is removed once its session's transcript is gone, so a session you can still resume keeps it; deleting the folder just makes the next count start over.
+- Long sessions stay cheap to look up. The daemon saves the total up to a checkpoint in `~/.claude/token-tracker-spend/` (no key is stored) and asks only for newer rows, going back a few minutes because a row is written when its request ends (twice the session's longest request, between 5 minutes and an hour). A first count, or catching up after a pause, asks only about the times the transcripts show work, so idle days cost nothing. A file is removed once its session's transcript is gone, so a session you can still resume keeps it; deleting the folder just makes the next count start over.
 - The gateway is shared, so the daemon is gentle with it: at most 60 requests a minute per gateway, sessions spread a few seconds apart, and after a failed or timed-out lookup the wait doubles, from 30 seconds up to 10 minutes.
 - Claude Code's figure can also be wrong for a Claude model newer than the installed version; the gateway's is not affected.
+
+`⏳` after the cost means a first count or a catch-up is still running; the figure beside it is not the gateway's total yet.
 
 ### Turning gateway lookups off
 

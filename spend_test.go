@@ -81,7 +81,7 @@ func TestSpendIncremental(t *testing.T) {
 	store := spendStore{dir: filepath.Join(t.TempDir(), "spend")}
 	ask := func(now time.Time) (float64, int) {
 		t.Helper()
-		usd, rows, err := fetchGatewaySpend(newGatewayClient(""), store, srv.URL, "sk-secret", "s", start, now)
+		usd, rows, err := fetchGatewaySpend(newGatewayClient(""), store, srv.URL, "sk-secret", "s", start, now, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +146,7 @@ func TestSpendResumesAfterFailure(t *testing.T) {
 	defer srv.Close()
 	store := spendStore{dir: t.TempDir()}
 	fetch := func() (float64, error) {
-		usd, _, err := fetchGatewaySpend(newGatewayClient(""), store, srv.URL, "k", "s", start, spendNow)
+		usd, _, err := fetchGatewaySpend(newGatewayClient(""), store, srv.URL, "k", "s", start, spendNow, nil)
 		return usd, err
 	}
 	if usd, err := fetch(); err == nil || usd != 0 {
@@ -170,7 +170,7 @@ func TestSpendPagingCountsOnce(t *testing.T) {
 		fmt.Fprintf(w, `{"data":[%s],"total_pages":2}`, row)
 	}))
 	defer srv.Close()
-	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "k", "s", spendNow.Add(-2*time.Hour), spendNow)
+	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "k", "s", spendNow.Add(-2*time.Hour), spendNow, nil)
 	if err != nil || usd != 1 || rows != 1 {
 		t.Errorf("usd = %v rows = %d err = %v, want 1 once", usd, rows, err)
 	}

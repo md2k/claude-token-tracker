@@ -51,7 +51,7 @@ func TestFetchGatewaySpend(t *testing.T) {
 
 	from := time.Date(2026, 12, 29, 9, 31, 0, 0, time.UTC)
 	to := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL+"/", "sk-test", "mine", from, to)
+	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL+"/", "sk-test", "mine", from, to, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestFetchGatewaySpendRefusals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(tt.handler)
 			defer srv.Close()
-			_, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now())
+			_, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now(), nil)
 			var ge *gatewayError
 			if !errors.As(err, &ge) {
 				t.Fatalf("err = %v, want *gatewayError", err)
@@ -239,7 +239,7 @@ func TestFetchGatewaySpendTooManyPages(t *testing.T) {
 		fmt.Fprintf(w, `{"data":[{"session_id":"s","startTime":%q,"spend":1}],"total_pages":100000}`, time.Now().UTC().Format(time.RFC3339))
 	}))
 	defer srv.Close()
-	usd, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now())
+	usd, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now(), nil)
 	if err == nil || usd != 0 {
 		t.Fatalf("usd = %v err = %v, want an error rather than a partial sum", usd, err)
 	}

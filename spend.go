@@ -18,9 +18,12 @@ import (
 // that started after it are asked for again.
 
 const (
-	// A row appears after its request ends, filed under the time it started.
-	// Rows younger than this are read again each time instead of being saved.
-	spendOverlap = 15 * time.Minute
+	// A row appears after its request ends, filed under the time it started, so
+	// the newest rows are read again each time instead of being saved. How far
+	// back depends on the longest request the session has made.
+	spendOverlapUnknown = 15 * time.Minute // until a request's length is known
+	spendOverlapMin     = 5 * time.Minute
+	spendOverlapMax     = time.Hour
 	// History without a checkpoint is walked in steps this long, each saved, so
 	// a first count of an old session stays within the gateway's time limit and
 	// carries on where it stopped.
@@ -39,11 +42,30 @@ type checkpoint struct {
 	Through time.Time `json:"through"`
 	USD     float64   `json:"usd"`
 	Rows    int       `json:"rows"`
+	Longest float64   `json:"longest_seconds,omitempty"` // longest request seen
 }
 
 func (c *checkpoint) add(row spendRow) {
 	c.USD += row.Spend
 	c.Rows++
+}
+
+func (c *checkpoint) observe(rows []spendRow) {
+	for _, row := range rows {
+		if end, err := time.Parse(time.RFC3339Nano, row.EndTime); err == nil {
+			c.Longest = max(c.Longest, end.Sub(row.started).Seconds())
+		}
+	}
+}
+
+// overlap is how far the checkpoint stays behind the newest row: twice the
+// longest request seen, since a longer one may still come.
+func (c checkpoint) overlap() time.Duration {
+	if c.Longest <= 0 {
+		return spendOverlapUnknown
+	}
+	d := time.Duration(2 * c.Longest * float64(time.Second))
+	return min(max(d, spendOverlapMin), spendOverlapMax)
 }
 
 // spendStore keeps one checkpoint file per session. An empty dir keeps nothing.
@@ -133,32 +155,70 @@ func (s spendStore) prune(now time.Time) {
 }
 
 // fetchGatewaySpend sums what the gateway recorded for one session that began
-// at from.
-func fetchGatewaySpend(client *http.Client, store spendStore, base, key, sessionID string, from, now time.Time) (float64, int, error) {
+// at from. active is when its transcripts show it working: nothing else is asked
+// about, and with none given everything since from is.
+func fetchGatewaySpend(client *http.Client, store spendStore, base, key, sessionID string, from, now time.Time, active spans) (float64, int, error) {
 	done := store.load(sessionID, base)
 	if done.Through.IsZero() {
-		done.Through = from.UTC().Add(-time.Hour).Truncate(time.Second) // allow for clock differences
+		done.Through = from.UTC().Add(-activityPad).Truncate(time.Second)
 	}
+	windows := active.windows()
 
-	for now.Sub(done.Through) > spendStep+spendOverlap {
-		end := done.Through.Add(spendStep)
-		rows, err := fetchSpendRows(client, base, key, sessionID, done.Through, end)
+	// Everything but the newest stretch is complete: count it a step at a time,
+	// saving as it goes, and jump over the pauses.
+	end := now.Add(spendStep)
+	for {
+		i := 0
+		for i < len(windows) && !windows[i].to.After(done.Through) {
+			i++
+		}
+		var stop time.Time // end of a finished window, zero for the newest one
+		if i < len(windows) {
+			if start := windows[i].from.UTC().Truncate(time.Second); start.After(done.Through) {
+				done.Through = start
+			}
+			if i < len(windows)-1 && windows[i].to.Before(now) {
+				stop = windows[i].to.UTC().Truncate(time.Second).Add(time.Second)
+			}
+		}
+		if len(windows) > 0 && windows[len(windows)-1].to.Before(end) {
+			end = windows[len(windows)-1].to.UTC().Truncate(time.Second).Add(time.Second)
+		}
+		if stop.IsZero() {
+			latest := now
+			if end.Before(latest) {
+				latest = end
+			}
+			if latest.Sub(done.Through) <= spendStep+done.overlap() {
+				break
+			}
+		}
+		next := done.Through.Add(spendStep)
+		if !stop.IsZero() && stop.Before(next) {
+			next = stop
+		}
+		rows, err := fetchSpendRows(client, base, key, sessionID, done.Through, next)
 		if err != nil {
 			return 0, 0, err
 		}
+		done.observe(rows)
 		for _, row := range rows {
-			if row.started.Before(end) { // one that started at the boundary belongs to the next step
+			if row.started.Before(next) { // one that started at the boundary belongs to the next step
 				done.add(row)
 			}
 		}
-		done.Through = end
+		done.Through = next
 		store.save(sessionID, done)
 	}
 
-	recent, err := fetchSpendRows(client, base, key, sessionID, done.Through, now.Add(spendStep))
+	if !end.After(done.Through) {
+		return done.USD, done.Rows, nil
+	}
+	recent, err := fetchSpendRows(client, base, key, sessionID, done.Through, end)
 	if err != nil {
 		return 0, 0, err
 	}
+	done.observe(recent)
 	// Move the checkpoint up to a safe distance behind the newest row, going by
 	// the gateway's clock, not this machine's.
 	var newest time.Time
@@ -171,7 +231,7 @@ func fetchGatewaySpend(client *http.Client, store spendStore, base, key, session
 		newest = now
 	}
 	through := done.Through
-	if t := newest.Add(-spendOverlap).UTC().Truncate(time.Second); !newest.IsZero() && t.After(through) {
+	if t := newest.Add(-done.overlap()).UTC().Truncate(time.Second); !newest.IsZero() && t.After(through) {
 		through = t
 	}
 	var young checkpoint
