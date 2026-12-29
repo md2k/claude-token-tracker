@@ -360,11 +360,26 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 
 ### Turning gateway lookups off
 
-Set `TOKEN_TRACKER_COST=estimate` and the daemon never reads the spend logs for that session. Set it for one Claude Code instance in its shell, or for all in `~/.claude/settings.json`:
+Two independent switches. Each can be set for one session or for all of them:
+
+| What it stops | For one session (environment) | For every session (`~/.claude/token-tracker.json`) |
+|---|---|---|
+| Reading the session's spend records | `TOKEN_TRACKER_COST=estimate` | `"cost": "estimate"` |
+| Reading the gateway's price list | `TOKEN_TRACKER_PRICES=off` | `"prices": "off"` |
+
+```bash
+TOKEN_TRACKER_COST=estimate TOKEN_TRACKER_PRICES=off claude
+```
 
 ```json
-{ "env": { "TOKEN_TRACKER_COST": "estimate" } }
+{ "cost": "estimate", "prices": "off" }
 ```
+
+- The session's variable wins over the file, so one session can turn a switch back on (`TOKEN_TRACKER_COST=gateway`, `TOKEN_TRACKER_PRICES=on`).
+- With both off the daemon makes no request to the gateway for that session.
+- A file that is not valid JSON turns both off.
+- Set the variables in the shell that starts Claude Code. A value under `env` in Claude Code's `settings.json` overrides the shell, so use the file above for a global choice.
+- Without the price list nothing is priced: a session with non-Claude models shows Claude Code's figure as `~…ᵉ`, and a session the gateway has only part of is marked but not filled.
 
 ### Estimates
 
@@ -372,7 +387,7 @@ Set `TOKEN_TRACKER_COST=estimate` and the daemon never reads the spend logs for 
 |---|---|
 | Lookups have failed for 3 minutes | the last gateway figure plus what Claude Code has added since |
 | The gateway has only part of the session: replies in the transcript are more than an hour older than its oldest record | the gateway's records plus those replies priced at its rates. This happens when the gateway has deleted old spend logs, when a key can only see its own requests, or when the session started on another endpoint. It is closer than the records alone, but still low |
-| No gateway figure and a non-Claude model was used (opted out, or the key cannot read spend) | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
+| No gateway figure and a non-Claude model was used (opted out, or the key cannot read spend), and the price list may be read | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
 | Same, but the rates are not available | Claude Code's figure, which can be several times too high |
 
 A priced estimate **reads low**: some calls Claude Code makes are billed but not written to the transcript, such as the model call behind a web search, background calls and the auto-mode classifier for non-Claude models. In test sessions that was 5% to 20% of the cost.

@@ -48,6 +48,9 @@ const PATH_MAX_LENGTH = 40;
 const PATH_SHORTEN_STRATEGY = true;
 const BRANCH_MAX_LENGTH = 32;    // longer branch names keep their start and end
 
+// Settings for every session: { "cost": "estimate", "prices": "off" }
+const CONFIG_PATH = join(homedir(), '.claude', 'token-tracker.json');
+
 // Cache TTL Countdown Configuration
 const CACHE_TTL_COUNTDOWN = true;  // set to false to hide the countdown
 
@@ -118,6 +121,32 @@ function proxyFor(url) {
 // session's spend. With apiKeyHelper the key is not in the environment: the
 // daemon then has it from key-tap, filed under this Claude Code process.
 // Nothing for a direct Anthropic connection.
+// What the tracker may ask the gateway for. The session's variable wins over the
+// file, which applies to every session. A file that is not valid JSON turns
+// both off: it is there to restrict.
+function gatewaySettings() {
+  let file = {};
+  if (existsSync(CONFIG_PATH)) {
+    try {
+      file = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8')) ?? {};
+    } catch {
+      file = { cost: 'estimate', prices: 'off' };
+    }
+  }
+  const allowed = (values) => {
+    for (const value of values) {
+      const word = String(value ?? '').trim().toLowerCase();
+      if (['estimate', 'off', 'false', '0'].includes(word)) return false;
+      if (['gateway', 'on', 'true', '1'].includes(word)) return true;
+    }
+    return true;
+  };
+  return {
+    spend: allowed([process.env.TOKEN_TRACKER_COST, file.cost]),
+    prices: allowed([process.env.TOKEN_TRACKER_PRICES, file.prices])
+  };
+}
+
 function gatewayHeaders() {
   const base = process.env.ANTHROPIC_BASE_URL || '';
   const key = process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || '';
@@ -125,11 +154,12 @@ function gatewayHeaders() {
     const url = new URL(base);
     if (url.hostname === 'api.anthropic.com') return {};
     const proxy = proxyFor(url);
+    const may = gatewaySettings();
     return {
       'X-Gateway-Base-Url': base,
       'X-Claude-Cost': String(cost),
-      // TOKEN_TRACKER_COST=estimate: do not read spend from the gateway
-      ...(process.env.TOKEN_TRACKER_COST === 'estimate' && { 'X-Cost-Mode': 'estimate' }),
+      ...(!may.spend && { 'X-Cost-Mode': 'estimate' }),
+      ...(!may.prices && { 'X-Price-List': 'off' }),
       ...(key && { 'X-Gateway-Key': key }),
       ...(process.env.CLAUDE_PID && { 'X-Claude-Pid': process.env.CLAUDE_PID }),
       ...(proxy && { 'X-Gateway-Proxy': proxy })

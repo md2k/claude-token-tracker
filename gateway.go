@@ -175,6 +175,7 @@ type gatewayState struct {
 	failures     int       // failed lookups in a row
 	spread       time.Duration
 	off          bool      // spend lookups turned off for this session
+	noPrices     bool      // the price list may not be read for this session
 	oldest       time.Time // start of the oldest spend row found
 
 	prices                modelPrices // for the estimate
@@ -188,6 +189,12 @@ func (g *gatewayState) setOldest(base string, oldest time.Time) {
 	if g.base == base {
 		g.oldest = oldest
 	}
+}
+
+func (g *gatewayState) setNoPrices(no bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.noPrices = no
 }
 
 // setOff turns spend lookups off or on, as the session's instance asks.
@@ -345,7 +352,7 @@ type priceFetcher func(base, key, proxy string) (modelPrices, error)
 // refreshPricesAsync reads the price list in the background, at most hourly.
 func (g *gatewayState) refreshPricesAsync(now time.Time, fetch priceFetcher) {
 	g.mu.Lock()
-	if g.base == "" || g.pricesFetching || now.Before(g.pricesRetry) || (g.prices != nil && now.Sub(g.pricesAt) < priceMaxAge) {
+	if g.base == "" || g.noPrices || g.pricesFetching || now.Before(g.pricesRetry) || (g.prices != nil && now.Sub(g.pricesAt) < priceMaxAge) {
 		g.mu.Unlock()
 		return
 	}
@@ -371,5 +378,8 @@ func (g *gatewayState) refreshPricesAsync(now time.Time, fetch priceFetcher) {
 func (g *gatewayState) priceList() modelPrices {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.noPrices {
+		return nil
+	}
 	return g.prices // replaced as a whole, never changed in place
 }

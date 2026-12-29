@@ -343,6 +343,7 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		}
 		tracker.gw.configure(base, key, proxy)
 		tracker.gw.setOff(r.Header.Get("X-Cost-Mode") == "estimate")
+		tracker.gw.setNoPrices(r.Header.Get("X-Price-List") == "off")
 		if usd, err := strconv.ParseFloat(r.Header.Get("X-Claude-Cost"), 64); err == nil {
 			tracker.gw.reportClaudeCost(usd)
 		}

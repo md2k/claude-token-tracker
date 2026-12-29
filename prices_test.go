@@ -164,3 +164,52 @@ func TestPruneFollowsTranscripts(t *testing.T) {
 		t.Error("kept a checkpoint whose transcript is gone")
 	}
 }
+
+// Both switches off: the gateway is not asked anything. Price list off alone: no
+// price request, and nothing is priced.
+func TestTokensHandlerSwitches(t *testing.T) {
+	for name, tc := range map[string]struct {
+		headers      map[string]string
+		spend, price bool
+		state        string
+	}{
+		"both off":   {map[string]string{"X-Cost-Mode": "estimate", "X-Price-List": "off"}, false, false, gwOff},
+		"prices off": {map[string]string{"X-Price-List": "off"}, true, false, gwOK},
+		"spend off":  {map[string]string{"X-Cost-Mode": "estimate"}, false, true, gwOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupTestDaemon(t)
+			var spend, priced atomic.Int32
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/spend/") {
+					spend.Add(1)
+					w.Write([]byte(`{"data":[],"total_pages":0}`))
+					return
+				}
+				priced.Add(1)
+				w.Write([]byte(`{"data":[{"model_name":"deepseek-v4-pro","model_info":{"input_cost_per_token":1,"output_cost_per_token":1}}]}`))
+			}))
+			defer gw.Close()
+			path := writeTranscript(t, "sess-sw",
+				assistantLine("m1", deepseekRouterID, time.Now().UTC().Format(time.RFC3339), 1, 1, 1))
+			headers := map[string]string{"X-Gateway-Base-Url": gw.URL, "X-Gateway-Key": "sk-secret"}
+			for k, v := range tc.headers {
+				headers[k] = v
+			}
+			var reply map[string]any
+			for i := 0; i < 15; i++ {
+				reply = getTokens(t, path, headers)
+				time.Sleep(20 * time.Millisecond)
+			}
+			if (spend.Load() > 0) != tc.spend || (priced.Load() > 0) != tc.price {
+				t.Errorf("spend requests %d, price requests %d", spend.Load(), priced.Load())
+			}
+			if got := gatewayOf(t, reply)["state"]; got != tc.state {
+				t.Errorf("state = %v, want %v", got, tc.state)
+			}
+			if reply["estimate"].(map[string]any)["state"] == gwOK && !tc.price {
+				t.Error("priced without the price list")
+			}
+		})
+	}
+}
