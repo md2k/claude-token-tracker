@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,6 +32,9 @@ const (
 // checkpoint is the sum of every row of a session that started before Through.
 // It never holds a key.
 type checkpoint struct {
+	// The session cannot be resumed without its transcript, so neither is kept without it.
+	Transcript string `json:"transcript,omitempty"`
+
 	Base    string    `json:"base"`
 	Through time.Time `json:"through"`
 	USD     float64   `json:"usd"`
@@ -42,7 +47,10 @@ func (c *checkpoint) add(row spendRow) {
 }
 
 // spendStore keeps one checkpoint file per session. An empty dir keeps nothing.
-type spendStore struct{ dir string }
+type spendStore struct {
+	dir        string
+	transcript string // of the session being looked up, noted in its checkpoint
+}
 
 // spendDir puts the checkpoints beside the PID file.
 func spendDir(pidFile string) string {
@@ -79,6 +87,9 @@ func (s spendStore) save(sessionID string, c checkpoint) {
 	if path == "" {
 		return
 	}
+	if s.transcript != "" {
+		c.Transcript = s.transcript
+	}
 	raw, err := json.Marshal(c)
 	if err != nil || os.MkdirAll(s.dir, 0o700) != nil {
 		return
@@ -93,7 +104,9 @@ func (s spendStore) save(sessionID string, c checkpoint) {
 	}
 }
 
-// prune removes the files of sessions not looked up for a long time.
+// prune removes the checkpoints whose transcript is gone. A quiet session keeps
+// its file, since it can be resumed; the age limit is only for files that do not
+// name a transcript.
 func (s spendStore) prune(now time.Time) {
 	if s.dir == "" {
 		return
@@ -103,8 +116,18 @@ func (s spendStore) prune(now time.Time) {
 		return
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && !e.IsDir() && now.Sub(info.ModTime()) > spendStateMaxAge {
-			os.Remove(filepath.Join(s.dir, e.Name()))
+		info, err := e.Info()
+		if err != nil || e.IsDir() {
+			continue
+		}
+		path := filepath.Join(s.dir, e.Name())
+		var c checkpoint
+		if raw, err := os.ReadFile(path); err == nil && json.Unmarshal(raw, &c) == nil && c.Transcript != "" {
+			if _, err := os.Stat(c.Transcript); errors.Is(err, fs.ErrNotExist) {
+				os.Remove(path)
+			}
+		} else if now.Sub(info.ModTime()) > spendStateMaxAge {
+			os.Remove(path)
 		}
 	}
 }
@@ -185,6 +208,7 @@ func fetchSpendRows(client *http.Client, base, key, sessionID string, from, to t
 	for page := 1; ; page++ {
 		q.Set("page", strconv.Itoa(page))
 		u.RawQuery = q.Encode()
+		gwCalls.wait(u.Host)
 		listing, err := fetchSpendPage(client, u.String(), key)
 		if err != nil {
 			return nil, err

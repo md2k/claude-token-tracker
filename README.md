@@ -220,7 +220,8 @@ curl http://localhost:7777/shutdown
   - `cache_ttl_seconds`: Lifetime of the latest cache write (300 or 3600, 0 if none)
   - `subagents_running`, `subagents_total`: Subagents of this session
   - `model`, `model_anthropic`: Model of the latest main-conversation message
-  - `gateway_cost`: `{state, usd, rows, as_of}`, state one of `none`, `pending`, `ok`, `unavailable`. Filled only through the private socket
+  - `gateway_cost`: `{state, usd, rows, as_of}`, state one of `none`, `pending`, `ok`, `stale`, `unavailable`, `off`. Filled only through the private socket
+  - `estimate`: `{state, usd}`, the transcript priced at the gateway's rates; `ok` or `none`
   - `subagents_input_tokens`, `subagents_output_tokens`, `subagents_cache_read`, `subagents_cache_create`: the subagents' share of the totals
   - `invalidation_count`: Number of cache invalidations detected (drops ≥ 10k tokens)
   - `total_tokens_invalidated`: Sum of all cache_read drops across invalidations
@@ -278,7 +279,7 @@ Sonnet 5.6     │ 1m ctx   │ 🤖 0/2: ⚡5.1m 299.5k↓ 56.3k↑ᵈ │ $18.
 |---|---|
 | `ᵈ` | Read from the transcript by the daemon |
 | `ᵍʷ` | Cost recorded by the gateway (fetched by the daemon) |
-| `~…ᵉ` | **Estimate**. Either the gateway stopped answering (its last record plus what Claude Code has added since), or there is no gateway record and a non-Claude model was used, where Claude Code's figure can be several times too high |
+| `~…ᵉ` | **Estimate**: there is no current gateway figure. See [Estimates](#estimates) |
 | none | Passed on from Claude Code as is |
 
 ### Line 1
@@ -350,8 +351,29 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 - If lookups fail for 3 minutes (an expired key, no network), the cost becomes `~…ᵉ`: the last record plus what Claude Code has added since. It returns to `ᵍʷ` at the next successful lookup.
 - The daemon is started with `HOME`, `PATH` and the `SSL_CERT_*` variables only.
 - The figure lags by up to half a minute.
-- Long sessions stay cheap to look up. The daemon saves the total up to a checkpoint in `~/.claude/token-tracker-spend/` (no key is stored) and asks only for rows that started after it, reading the last 15 minutes again because rows arrive late. The first count of an old session goes day by day and carries on where it stopped. Files unused for 90 days are removed; deleting the folder just makes the next count start over.
+- Long sessions stay cheap to look up. The daemon saves the total up to a checkpoint in `~/.claude/token-tracker-spend/` (no key is stored) and asks only for rows that started after it, reading the last 15 minutes again because rows arrive late. The first count of an old session goes day by day and carries on where it stopped. A file is removed once its session's transcript is gone, so a session you can still resume keeps it; deleting the folder just makes the next count start over.
+- The gateway is shared, so the daemon is gentle with it: at most 60 requests a minute per gateway, sessions spread a few seconds apart, and after a failed or timed-out lookup the wait doubles, from 30 seconds up to 10 minutes.
 - Claude Code's figure can also be wrong for a Claude model newer than the installed version; the gateway's is not affected.
+
+### Turning gateway lookups off
+
+Set `TOKEN_TRACKER_COST=estimate` and the daemon never reads the spend logs for that session. Set it for one Claude Code instance in its shell, or for all in `~/.claude/settings.json`:
+
+```json
+{ "env": { "TOKEN_TRACKER_COST": "estimate" } }
+```
+
+### Estimates
+
+| When | What `~…ᵉ` is |
+|---|---|
+| Lookups have failed for 3 minutes | the last gateway figure plus what Claude Code has added since |
+| No gateway figure and a non-Claude model was used (opted out, or the key cannot read spend) | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
+| Same, but the rates are not available | Claude Code's figure, which can be several times too high |
+
+A priced estimate **reads low**: some calls Claude Code makes are billed but not written to the transcript, such as the model call behind a web search, background calls and the auto-mode classifier for non-Claude models. In test sessions that was 5% to 20% of the cost.
+
+A session with Claude models only shows Claude Code's own figure without a marker: it includes those calls, and is wrong only if your Claude Code version does not know a model's price.
 
 ### Keys from `apiKeyHelper`
 

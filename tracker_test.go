@@ -135,6 +135,10 @@ func TestTokensHandlerGatewayCost(t *testing.T) {
 	var requests atomic.Int32
 	var gotAuth atomic.Value
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/spend/") {
+			http.NotFound(w, r) // the price list, asked for while the first lookup runs
+			return
+		}
 		requests.Add(1)
 		gotAuth.Store(r.Header.Get("Authorization"))
 		w.Write([]byte(`{"data":[{"session_id":"sess-1","startTime":"` + time.Now().UTC().Format(time.RFC3339) + `","spend":0.5},{"session_id":"other","spend":9},{"session_id":"sess-1","startTime":"` + time.Now().UTC().Format(time.RFC3339) + `","spend":0.25}],"total_pages":1}`))
@@ -200,7 +204,9 @@ func TestTokensHandlerGatewayRefusesSpend(t *testing.T) {
 	setupTestDaemon(t)
 	var requests atomic.Int32
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
+		if strings.HasPrefix(r.URL.Path, "/spend/") {
+			requests.Add(1)
+		}
 		http.Error(w, "route not allowed", http.StatusForbidden)
 	}))
 	defer gw.Close()

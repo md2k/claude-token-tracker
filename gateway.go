@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -25,10 +26,11 @@ const (
 	gwOK          = "ok"          // usd is what the gateway recorded
 	gwUnavailable = "unavailable" // gateway in use, but it cannot report spend to this key
 	gwStale       = "stale"       // usd was right once; lookups have failed since
+	gwOff         = "off"         // the user turned spend lookups off
 
 	gwMinInterval        = 30 * time.Second // between two fetches for one session
 	gwSettle             = 10 * time.Second // spend rows land a few seconds after the reply
-	gwUnavailableBackoff = 10 * time.Minute // after the gateway refused the spend route
+	gwUnavailableBackoff = 10 * time.Minute // after a refusal, and the longest wait after failures
 	gwStaleAfter         = 3 * time.Minute  // of failed lookups before a figure counts as old
 	gwFetchTimeout       = 30 * time.Second // for one page
 	gwMaxBody            = 64 << 20         // bytes read from one page of spend rows
@@ -161,6 +163,30 @@ type gatewayState struct {
 	claudeCost   float64   // Claude Code's figure, as the status line last reported it
 	costAtStart  float64   // the same when the running fetch started
 	failingSince time.Time // first failed lookup since the last good one
+	failures     int       // failed lookups in a row
+	spread       time.Duration
+	off          bool // spend lookups turned off for this session
+
+	prices                modelPrices // for the estimate
+	pricesAt, pricesRetry time.Time
+	pricesFetching        bool
+}
+
+// setOff turns spend lookups off or on, as the session's instance asks.
+func (g *gatewayState) setOff(off bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.off = off
+}
+
+// failureBackoff doubles the wait with every failure in a row: a lookup that is
+// too slow for the gateway must not be repeated at full pace.
+func failureBackoff(failures int) time.Duration {
+	d := gwMinInterval
+	for i := 1; i < failures && d < gwUnavailableBackoff; i++ {
+		d *= 2
+	}
+	return min(d, gwUnavailableBackoff)
 }
 
 func (g *gatewayState) reportClaudeCost(usd float64) {
@@ -178,6 +204,7 @@ func (g *gatewayState) configure(base, key, proxy string) {
 		g.base, g.key, g.proxy = "", "", ""
 		g.cost = GatewayCost{}
 		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
+		g.failures, g.prices, g.pricesAt, g.pricesRetry = 0, nil, time.Time{}, time.Time{}
 		return
 	}
 	g.proxy = proxy
@@ -187,11 +214,13 @@ func (g *gatewayState) configure(base, key, proxy string) {
 		g.base, g.key = base, key
 		g.cost = GatewayCost{State: gwPending}
 		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
+		g.failures, g.prices, g.pricesAt, g.pricesRetry = 0, nil, time.Time{}, time.Time{}
 	case g.key != key:
 		// A new key on the same gateway (temporary keys rotate): ask again at
 		// once, and keep the figure until it answers.
 		g.key = key
-		g.lastStart, g.retryAfter = time.Time{}, time.Time{}
+		g.lastStart, g.retryAfter, g.pricesRetry = time.Time{}, time.Time{}, time.Time{}
+		g.failures = 0
 		if g.cost.State != gwOK {
 			g.cost = GatewayCost{State: gwPending}
 		}
@@ -205,6 +234,9 @@ func (g *gatewayState) snapshotAt(now time.Time) GatewayCost {
 	defer g.mu.Unlock()
 	if g.cost.State == "" {
 		return GatewayCost{State: gwNone}
+	}
+	if g.off {
+		return GatewayCost{State: gwOff}
 	}
 	c := g.cost
 	if c.State == gwOK && !g.failingSince.IsZero() && now.Sub(g.failingSince) >= gwStaleAfter {
@@ -236,13 +268,15 @@ func (g *gatewayState) refreshAsync(sessionID string, from, lastMod, now time.Ti
 	if !g.failingSince.IsZero() {
 		lastMod = now // keep trying while lookups fail, even with a still transcript
 	}
-	if g.base == "" || !needsRefresh(now, g.lastStart, lastMod, g.retryAfter, g.inFlight) {
+	tooSoon := !g.lastStart.IsZero() && now.Sub(g.lastStart) < gwMinInterval+g.spread
+	if g.base == "" || g.off || tooSoon || !needsRefresh(now, g.lastStart, lastMod, g.retryAfter, g.inFlight) {
 		g.mu.Unlock()
 		return
 	}
 	g.inFlight = true
 	g.lastStart = now
 	g.costAtStart = g.claudeCost
+	g.spread = rand.N(gwJitter)
 	base, key, proxy := g.base, g.key, g.proxy
 	g.mu.Unlock()
 
@@ -261,7 +295,7 @@ func (g *gatewayState) finish(base, key, sessionID string, usd float64, rows int
 	}
 	if err == nil {
 		g.cost = GatewayCost{State: gwOK, USD: usd, Rows: rows, AsOf: now.Unix(), ClaudeCostAt: g.costAtStart}
-		g.retryAfter, g.failingSince = time.Time{}, time.Time{}
+		g.retryAfter, g.failingSince, g.failures = time.Time{}, time.Time{}, 0
 		return
 	}
 	if g.failingSince.IsZero() {
@@ -270,6 +304,9 @@ func (g *gatewayState) finish(base, key, sessionID string, usd float64, rows int
 	var ge *gatewayError
 	if errors.As(err, &ge) && ge.refused() {
 		g.retryAfter = now.Add(gwUnavailableBackoff)
+	} else {
+		g.failures++
+		g.retryAfter = now.Add(failureBackoff(g.failures))
 	}
 	if g.cost.State != gwOK { // keep the last good figure through a passing failure
 		if g.cost.State != gwUnavailable && logger != nil {
@@ -277,4 +314,38 @@ func (g *gatewayState) finish(base, key, sessionID string, usd float64, rows int
 		}
 		g.cost = GatewayCost{State: gwUnavailable}
 	}
+}
+
+type priceFetcher func(base, key, proxy string) (modelPrices, error)
+
+// refreshPricesAsync reads the price list in the background, at most hourly.
+func (g *gatewayState) refreshPricesAsync(now time.Time, fetch priceFetcher) {
+	g.mu.Lock()
+	if g.base == "" || g.pricesFetching || now.Before(g.pricesRetry) || (g.prices != nil && now.Sub(g.pricesAt) < priceMaxAge) {
+		g.mu.Unlock()
+		return
+	}
+	g.pricesFetching = true
+	base, key, proxy := g.base, g.key, g.proxy
+	g.mu.Unlock()
+
+	go func() {
+		prices, err := fetch(base, key, proxy)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.pricesFetching = false
+		switch {
+		case g.base != base:
+		case err != nil:
+			g.pricesRetry = time.Now().Add(priceBackoff)
+		default:
+			g.prices, g.pricesAt = prices, time.Now()
+		}
+	}()
+}
+
+func (g *gatewayState) priceList() modelPrices {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.prices // replaced as a whole, never changed in place
 }

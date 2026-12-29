@@ -128,6 +128,8 @@ function gatewayHeaders() {
     return {
       'X-Gateway-Base-Url': base,
       'X-Claude-Cost': String(cost),
+      // TOKEN_TRACKER_COST=estimate: do not read spend from the gateway
+      ...(process.env.TOKEN_TRACKER_COST === 'estimate' && { 'X-Cost-Mode': 'estimate' }),
       ...(key && { 'X-Gateway-Key': key }),
       ...(process.env.CLAUDE_PID && { 'X-Claude-Pid': process.env.CLAUDE_PID }),
       ...(proxy && { 'X-Gateway-Proxy': proxy })
@@ -177,6 +179,7 @@ let tokenStatus = 'ok'; // 'ok', 'starting', 'unavailable'
 let cacheEvent = '';
 let gatewayUsd = null;        // what the gateway recorded for this session, when it can say
 let gatewayEstimate = null;   // last recorded figure plus what Claude Code added since
+let pricedEstimate = null;    // the transcript priced at the gateway's rates
 let nonAnthropicSeen = false; // Claude Code has no price for other providers' models
 let cacheLastReadTimestamp = 0;
 let cacheTTLOffset = 20;
@@ -244,6 +247,7 @@ if (transcriptPath) {
       }
     }
     nonAnthropicSeen = tokens.non_anthropic_seen || false;
+    if (tokens.estimate?.state === 'ok') pricedEstimate = tokens.estimate.usd;
     invalidationCount = tokens.invalidation_count || 0;
     cacheLastReadTimestamp = tokens.cache_last_read_timestamp || 0;
     cacheTTLOffset = tokens.cache_ttl_offset_seconds || 20;
@@ -405,12 +409,13 @@ if (subagentsTotal > 0) {
 if (agentName) line1Parts.push(`${esc('38;5;141')}🤖 ${agentName}${reset}`);
 
 // Cost: the gateway's own record when it can say. If it stopped answering, that
-// record plus Claude Code's growth since. Otherwise Claude Code's figure,
+// record plus Claude Code's growth since. With non-Claude models and no record,
+// the transcript priced at the gateway's rates. Otherwise Claude Code's figure,
 // marked "~…ᵉ" once a non-Claude model was used, since it can be several times off.
 line1Parts.push(gatewayUsd !== null
   ? `${esc('38;5;226')}$${gatewayUsd.toFixed(4)}ᵍʷ${reset}`
-  : gatewayEstimate !== null
-    ? `${esc('38;5;226')}~$${gatewayEstimate.toFixed(4)}ᵉ${reset}`
+  : gatewayEstimate !== null || (nonAnthropicSeen && pricedEstimate !== null)
+    ? `${esc('38;5;226')}~$${(gatewayEstimate ?? pricedEstimate).toFixed(4)}ᵉ${reset}`
     : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
 
 // Session ID — always present, full length
