@@ -50,6 +50,11 @@ type GatewayCost struct {
 	ClaudeCostAt float64 `json:"claude_cost_at"`
 	// A first count, or catching up after a pause, is still running.
 	Counting bool `json:"counting,omitempty"`
+	// When the oldest row found started. Replies well before it are not in USD:
+	// Incomplete says there are some, EstimatedUSD what they cost at list rates.
+	Oldest       int64   `json:"oldest,omitempty"`
+	Incomplete   bool    `json:"incomplete,omitempty"`
+	EstimatedUSD float64 `json:"estimated_usd,omitempty"`
 }
 
 // gatewayError means the gateway answered, but not with a spend listing.
@@ -169,11 +174,20 @@ type gatewayState struct {
 	failingSince time.Time // first failed lookup since the last good one
 	failures     int       // failed lookups in a row
 	spread       time.Duration
-	off          bool // spend lookups turned off for this session
+	off          bool      // spend lookups turned off for this session
+	oldest       time.Time // start of the oldest spend row found
 
 	prices                modelPrices // for the estimate
 	pricesAt, pricesRetry time.Time
 	pricesFetching        bool
+}
+
+func (g *gatewayState) setOldest(base string, oldest time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.base == base {
+		g.oldest = oldest
+	}
 }
 
 // setOff turns spend lookups off or on, as the session's instance asks.
@@ -209,6 +223,7 @@ func (g *gatewayState) configure(base, key, proxy string) {
 		g.cost = GatewayCost{}
 		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
 		g.failures, g.prices, g.pricesAt, g.pricesRetry = 0, nil, time.Time{}, time.Time{}
+		g.oldest = time.Time{}
 		return
 	}
 	g.proxy = proxy
@@ -219,6 +234,7 @@ func (g *gatewayState) configure(base, key, proxy string) {
 		g.cost = GatewayCost{State: gwPending}
 		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
 		g.failures, g.prices, g.pricesAt, g.pricesRetry = 0, nil, time.Time{}, time.Time{}
+		g.oldest = time.Time{}
 	case g.key != key:
 		// A new key on the same gateway (temporary keys rotate): ask again at
 		// once, and keep the figure until it answers.
@@ -245,6 +261,9 @@ func (g *gatewayState) snapshotAt(now time.Time) GatewayCost {
 	c := g.cost
 	if c.State == gwOK && !g.failingSince.IsZero() && now.Sub(g.failingSince) >= gwStaleAfter {
 		c.State = gwStale
+	}
+	if !g.oldest.IsZero() && (c.State == gwOK || c.State == gwStale) {
+		c.Oldest = g.oldest.Unix()
 	}
 	c.Counting = g.inFlight && (c.State == gwPending || now.Sub(g.lastStart) >= gwSlowLookup)
 	return c

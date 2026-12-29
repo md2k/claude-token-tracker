@@ -358,27 +358,40 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		// Without a first timestamp nothing was spent yet, and a saved total
 		// counted from a guessed start would stay wrong.
 		if !firstTimestamp.IsZero() {
-			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpendFor(path, active))
+			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpendFor(path, active, &tracker.gw))
 		}
 	}
 	gatewayCost := tracker.gw.snapshot()
 
-	// Without a gateway figure, a session with non-Claude models is priced here:
-	// Claude Code has no price for them.
+	// Pricing is needed for the part of a session the gateway does not have, and,
+	// without any gateway figure, for a session with non-Claude models: Claude
+	// Code has no price for those.
+	haveFigure := gatewayCost.State == gwOK || gatewayCost.State == gwStale
+	var missing []usageRecord
 	tracker.mu.RLock()
-	needEstimate := tracker.nonAnthropicSeen && gatewayCost.State != gwOK && gatewayCost.State != gwStale
+	if haveFigure && gatewayCost.Rows > 0 && gatewayCost.Oldest > 0 {
+		missing = repliesBefore(tracker.records, time.Unix(gatewayCost.Oldest, 0))
+	}
+	needEstimate := tracker.nonAnthropicSeen && !haveFigure
 	tracker.mu.RUnlock()
+	gatewayCost.Incomplete = len(missing) > 0
+
 	estimate := map[string]any{"state": gwNone, "usd": 0.0}
-	if needEstimate {
+	if needEstimate || gatewayCost.Incomplete {
 		if private {
 			tracker.gw.refreshPricesAsync(time.Now(), gatewayPrices)
 		}
 		prices := tracker.gw.priceList()
-		tracker.mu.RLock()
-		usd, ok := estimateCost(prices, tracker.records)
-		tracker.mu.RUnlock()
-		if ok {
-			estimate = map[string]any{"state": gwOK, "usd": usd}
+		if usd, ok := estimateCost(prices, missing); ok {
+			gatewayCost.EstimatedUSD = usd
+		}
+		if needEstimate {
+			tracker.mu.RLock()
+			usd, ok := estimateCost(prices, ownReplies(tracker.records))
+			tracker.mu.RUnlock()
+			if ok {
+				estimate = map[string]any{"state": gwOK, "usd": usd}
+			}
 		}
 	}
 
@@ -456,11 +469,12 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 }
 
 // gatewaySpendFor looks up the session whose transcript is at path.
-func gatewaySpendFor(path string, active spans) spendFetcher {
+func gatewaySpendFor(path string, active spans, gw *gatewayState) spendFetcher {
 	return func(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
 		client := newGatewayClient(proxy)
 		defer client.CloseIdleConnections()
-		store := spendStore{dir: spendDir(daemon.config.PIDFile), transcript: path}
+		store := spendStore{dir: spendDir(daemon.config.PIDFile), transcript: path,
+			found: func(oldest time.Time) { gw.setOldest(base, oldest) }}
 		return fetchGatewaySpend(client, store, base, key, sessionID, from, to, active)
 	}
 }
@@ -770,7 +784,8 @@ func (t *SessionTracker) applyLine(line string, sub bool) {
 		}
 		if r := (usageRecord{model: strings.TrimSuffix(info.Real, contextSuffix), at: lineTimestamp,
 			input: count("input_tokens"), output: count("output_tokens"), read: cacheRead,
-			write5m: max(0, cacheCreate-tier1h), write1h: tier1h}); r.input+r.output+r.read+r.write5m+r.write1h > 0 {
+			write5m: max(0, cacheCreate-tier1h), write1h: tier1h,
+			copied: copiedLine(data, sessionIDFromPath(t.path))}); r.input+r.output+r.read+r.write5m+r.write1h > 0 {
 			t.records = append(t.records, r)
 		}
 		if !info.Anthropic {

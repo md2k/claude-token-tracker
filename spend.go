@@ -43,11 +43,21 @@ type checkpoint struct {
 	USD     float64   `json:"usd"`
 	Rows    int       `json:"rows"`
 	Longest float64   `json:"longest_seconds,omitempty"` // longest request seen
+	// Start of the oldest row ever seen. Kept once found: the gateway may delete
+	// that row later, but it stays counted here.
+	Oldest time.Time `json:"oldest"`
 }
 
 func (c *checkpoint) add(row spendRow) {
 	c.USD += row.Spend
 	c.Rows++
+	c.seen(row.started)
+}
+
+func (c *checkpoint) seen(t time.Time) {
+	if !t.IsZero() && (c.Oldest.IsZero() || t.Before(c.Oldest)) {
+		c.Oldest = t
+	}
 }
 
 func (c *checkpoint) observe(rows []spendRow) {
@@ -71,7 +81,14 @@ func (c checkpoint) overlap() time.Duration {
 // spendStore keeps one checkpoint file per session. An empty dir keeps nothing.
 type spendStore struct {
 	dir        string
-	transcript string // of the session being looked up, noted in its checkpoint
+	transcript string          // of the session being looked up, noted in its checkpoint
+	found      func(time.Time) // told the oldest row of a lookup that succeeded
+}
+
+func (s spendStore) report(oldest time.Time) {
+	if s.found != nil {
+		s.found(oldest)
+	}
 }
 
 // spendDir puts the checkpoints beside the PID file.
@@ -97,7 +114,8 @@ func (s spendStore) load(sessionID, base string) checkpoint {
 		return fresh
 	}
 	var c checkpoint
-	if json.Unmarshal(raw, &c) != nil || c.Base != base {
+	// A total saved without its oldest row cannot be checked for missing history.
+	if json.Unmarshal(raw, &c) != nil || c.Base != base || (c.Rows > 0 && c.Oldest.IsZero()) {
 		return fresh
 	}
 	return c
@@ -212,6 +230,7 @@ func fetchGatewaySpend(client *http.Client, store spendStore, base, key, session
 	}
 
 	if !end.After(done.Through) {
+		store.report(done.Oldest)
 		return done.USD, done.Rows, nil
 	}
 	recent, err := fetchSpendRows(client, base, key, sessionID, done.Through, end)
@@ -243,7 +262,9 @@ func fetchGatewaySpend(client *http.Client, store spendStore, base, key, session
 		}
 	}
 	done.Through = through
+	done.seen(young.Oldest)
 	store.save(sessionID, done)
+	store.report(done.Oldest)
 	return done.USD + young.USD, done.Rows + young.Rows, nil
 }
 

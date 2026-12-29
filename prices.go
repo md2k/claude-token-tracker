@@ -26,6 +26,7 @@ type usageRecord struct {
 	model                                 string
 	at                                    time.Time
 	input, output, read, write5m, write1h int64
+	copied                                bool // carried over from another session, billed there
 }
 
 const (

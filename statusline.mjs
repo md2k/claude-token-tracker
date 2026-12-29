@@ -242,10 +242,15 @@ if (transcriptPath) {
     const gatewayCost = tokens.gateway_cost;
     gatewayCounting = gatewayCost?.counting || false;
     if (gatewayCost?.rows > 0) {
-      if (gatewayCost.state === 'ok') gatewayUsd = gatewayCost.usd;
+      // estimated_usd covers replies older than anything the gateway still has
+      const total = gatewayCost.usd + (gatewayCost.estimated_usd || 0);
+      if (gatewayCost.state === 'ok') {
+        if (gatewayCost.incomplete) gatewayEstimate = total;
+        else gatewayUsd = total;
+      }
       // Lookups have failed for a while: estimate rather than show an old figure as current
       if (gatewayCost.state === 'stale') {
-        gatewayEstimate = gatewayCost.usd + Math.max(0, cost - (gatewayCost.claude_cost_at ?? cost));
+        gatewayEstimate = total + Math.max(0, cost - (gatewayCost.claude_cost_at ?? cost));
       }
     }
     nonAnthropicSeen = tokens.non_anthropic_seen || false;

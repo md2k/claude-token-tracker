@@ -220,7 +220,7 @@ curl http://localhost:7777/shutdown
   - `cache_ttl_seconds`: Lifetime of the latest cache write (300 or 3600, 0 if none)
   - `subagents_running`, `subagents_total`: Subagents of this session
   - `model`, `model_anthropic`: Model of the latest main-conversation message
-  - `gateway_cost`: `{state, usd, rows, as_of, claude_cost_at, counting}`, state one of `none`, `pending`, `ok`, `stale`, `unavailable`, `off`. Filled only through the private socket
+  - `gateway_cost`: `{state, usd, rows, as_of, claude_cost_at, counting, oldest, incomplete, estimated_usd}`, state one of `none`, `pending`, `ok`, `stale`, `unavailable`, `off`. Filled only through the private socket
   - `estimate`: `{state, usd}`, the transcript priced at the gateway's rates; `ok` or `none`
   - `subagents_input_tokens`, `subagents_output_tokens`, `subagents_cache_read`, `subagents_cache_create`: the subagents' share of the totals
   - `invalidation_count`: Number of cache invalidations detected (drops ≥ 10k tokens)
@@ -371,6 +371,7 @@ Set `TOKEN_TRACKER_COST=estimate` and the daemon never reads the spend logs for 
 | When | What `~…ᵉ` is |
 |---|---|
 | Lookups have failed for 3 minutes | the last gateway figure plus what Claude Code has added since |
+| The gateway has only part of the session: replies in the transcript are more than an hour older than its oldest record | the gateway's records plus those replies priced at its rates. This happens when the gateway has deleted old spend logs, when a key can only see its own requests, or when the session started on another endpoint. It is closer than the records alone, but still low |
 | No gateway figure and a non-Claude model was used (opted out, or the key cannot read spend) | the transcript's tokens priced at the gateway's own rates from `/model/info`, including cache lifetimes, long-prompt tiers and off-peak hours. Read about hourly |
 | Same, but the rates are not available | Claude Code's figure, which can be several times too high |
 

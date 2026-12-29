@@ -179,7 +179,7 @@ func TestSpendPagingCountsOnce(t *testing.T) {
 func TestSpendStore(t *testing.T) {
 	dir := t.TempDir()
 	store := spendStore{dir: dir}
-	store.save("s", checkpoint{Base: "https://a.example.test", Through: spendNow, USD: 5, Rows: 2})
+	store.save("s", checkpoint{Base: "https://a.example.test", Through: spendNow, USD: 5, Rows: 2, Oldest: spendNow})
 	if got := store.load("s", "https://a.example.test"); got.USD != 5 {
 		t.Errorf("load = %+v", got)
 	}
