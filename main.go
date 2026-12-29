@@ -1,19 +1,18 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
+	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -57,6 +56,18 @@ type SessionTracker struct {
 	invalidationCount      int64
 	totalTokensInvalidated int64
 	seenMessageIDs         map[string]bool // dedupe: transcript logs each API message 2-3x; count each once
+	firstTimestamp         time.Time       // earliest transcript timestamp, bounds the gateway spend query
+	lastModel              ModelInfo       // model of the latest assistant message
+	modelsSeen             map[string]bool // real model names used in this session
+	nonAnthropicSeen       bool            // some message was served by a non-Claude model
+	gw                     gatewayState    // what the session's gateway recorded as spend
+	readOffset             int64           // end of the last complete line read from the transcript
+	cacheTTL               int             // seconds, from the latest cache write in the main transcript
+	subMu                  sync.Mutex      // serializes subagent scans, guards subFiles
+	subFiles               map[string]subagentFile
+	subUsage               TokenUsage // the subagents' share of usage
+	misses                 cacheMisses
+	prevRequest            cacheRequest // last main-conversation request that reached a model
 }
 
 // Config holds daemon configuration
@@ -99,6 +110,16 @@ func main() {
 		logger.SetOutput(io.Discard)
 	}
 
+	// Claim the port first: it is what makes one daemon the only one. Several
+	// status lines can start a daemon at once, and a loser must not touch the PID
+	// file or the socket on its way out.
+	// Loopback only: the API is unauthenticated.
+	addr := fmt.Sprintf("127.0.0.1:%d", config.Port)
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		logger.Fatalf("Server failed: %v", err)
+	}
+
 	// Write PID file
 	if err := writePIDFile(config.PIDFile); err != nil {
 		logger.Fatalf("Failed to write PID file: %v", err)
@@ -123,6 +144,12 @@ func main() {
 		go daemon.idleShutdownLoop()
 	}
 
+	if listener, err := listenSocket(socketPath(config.PIDFile)); err != nil {
+		logger.Printf("No private socket, so no gateway cost: %v", err)
+	} else {
+		go http.Serve(listener, socketHandler())
+	}
+
 	// Setup HTTP server
 	http.HandleFunc("/health", healthHandler)
 	http.HandleFunc("/tokens", tokensHandler)
@@ -130,10 +157,9 @@ func main() {
 	http.HandleFunc("/metrics", metricsHandler)
 	http.HandleFunc("/shutdown", shutdownHandler)
 
-	addr := fmt.Sprintf(":%d", config.Port)
 	logger.Printf("Token tracker daemon starting on %s (timeout: %v)", addr, formatTimeout(config))
 
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	if err := http.Serve(tcp, nil); err != nil {
 		logger.Fatalf("Server failed: %v", err)
 	}
 }
@@ -230,30 +256,9 @@ func writePIDFile(path string) error {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	// Check if already running
-	if data, err := os.ReadFile(path); err == nil {
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if processExists(pid) {
-			return fmt.Errorf("daemon already running (PID %d)", pid)
-		}
-		// Stale PID file, remove it
-		logger.Printf("Removing stale PID file (PID %d no longer exists)", pid)
-		os.Remove(path)
-	}
-
 	// Write current PID
 	pid := os.Getpid()
 	return os.WriteFile(path, []byte(fmt.Sprintf("%d\n", pid)), 0644)
-}
-
-func processExists(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// Signal 0 probes for existence; os.Signal(nil) is always rejected as unsupported
-	err = process.Signal(syscall.Signal(0))
-	return err == nil
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -286,6 +291,12 @@ func shutdownHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func tokensHandler(w http.ResponseWriter, r *http.Request) {
+	serveTokens(w, r, false)
+}
+
+// serveTokens answers /tokens. Only a request over the private socket may tell
+// the daemon which gateway and key a session uses, or make it call the gateway.
+func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 	daemon.updateLastRequest()
 
 	path := r.URL.Query().Get("path")
@@ -306,9 +317,39 @@ func tokensHandler(w http.ResponseWriter, r *http.Request) {
 	tracker.lastAccess = time.Now()
 	tracker.mu.Unlock()
 
-	// Return current usage with cache rebuilding status
+	subRunning, subTotal := tracker.scanSubagents(time.Now())
+
+	// The status line says which gateway the session talks to; it is per request
+	// because one daemon serves sessions that use different gateways and keys.
+	if private {
+		tracker.gw.configure(r.Header.Get("X-Gateway-Base-Url"), r.Header.Get("X-Gateway-Key"), r.Header.Get("X-Gateway-Proxy"))
+
+		tracker.mu.RLock()
+		firstTimestamp := tracker.firstTimestamp
+		lastMod := tracker.lastModTime
+		tracker.mu.RUnlock()
+		if firstTimestamp.IsZero() {
+			firstTimestamp = time.Now().AddDate(0, 0, -1)
+		}
+		if mod := tracker.subagentsLastMod(); mod.After(lastMod) {
+			lastMod = mod // a working subagent spends while the main transcript is still
+		}
+		tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpend)
+	}
+	gatewayCost := tracker.gw.snapshot()
+
 	tracker.mu.RLock()
 	usage := tracker.usage
+	cacheTTL := tracker.cacheTTL
+	subUsage := tracker.subUsage
+	misses := tracker.misses
+	lastModel := tracker.lastModel
+	nonAnthropicSeen := tracker.nonAnthropicSeen
+	modelsSeen := make([]string, 0, len(tracker.modelsSeen))
+	for name := range tracker.modelsSeen {
+		modelsSeen = append(modelsSeen, name)
+	}
+	sort.Strings(modelsSeen)
 	cacheInvalidatedAt := tracker.cacheInvalidatedAt
 	lastCacheCreate := tracker.lastCacheCreateTokens
 	lastTier5m := tracker.lastCacheTier5mTokens
@@ -349,7 +390,28 @@ func tokensHandler(w http.ResponseWriter, r *http.Request) {
 		"cache_ttl_offset_seconds":  int(daemon.config.CacheTTLOffset.Seconds()),
 		"invalidation_count":        invalidationCount,
 		"total_tokens_invalidated":  totalTokensInvalidated,
+		"model":                     lastModel.Real,
+		"model_anthropic":           lastModel.Anthropic,
+		"model_via_router":          lastModel.ViaRouter,
+		"non_anthropic_seen":        nonAnthropicSeen,
+		"models_seen":               modelsSeen,
+		"gateway_cost":              gatewayCost,
+		"cache_ttl_seconds":         cacheTTL,
+		"subagents_running":         subRunning,
+		"subagents_total":           subTotal,
+		"miss_rewritten_tokens":     misses.rewritten,
+		"last_miss_tokens":          misses.lastRewritten,
+		"last_miss_cause":           misses.lastCause,
+		"last_miss_timestamp":       unixOrZero(misses.lastAt),
+		"subagents_input_tokens":    subUsage.InputTokens,
+		"subagents_output_tokens":   subUsage.OutputTokens,
+		"subagents_cache_read":      subUsage.CacheReadTokens,
+		"subagents_cache_create":    subUsage.CacheCreateTokens,
 	})
+}
+
+func gatewaySpend(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
+	return fetchGatewaySpend(newGatewayClient(proxy), base, key, sessionID, from, to)
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
@@ -486,6 +548,8 @@ func newSessionTracker(path string) (*SessionTracker, error) {
 		watcher:        watcher,
 		stopChan:       make(chan struct{}),
 		seenMessageIDs: make(map[string]bool),
+		modelsSeen:     make(map[string]bool),
+		subFiles:       make(map[string]subagentFile),
 	}
 
 	// Initial parse
@@ -524,178 +588,219 @@ func (t *SessionTracker) parseFile() error {
 		return nil
 	}
 
-	file, err := os.Open(t.path)
+	offset, err := readCompleteLines(t.path, t.readOffset, daemon.config.MaxScanBufferSize, func(line string) {
+		t.applyLine(line, false)
+	})
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	t.readOffset = offset
 
-	// Seek to last read position for incremental parsing
-	if t.lastSize > 0 && t.lastSize <= info.Size() {
-		if _, err := file.Seek(t.lastSize, 0); err != nil {
-			return err
-		}
+	// Update tracking info (handlers read these under the lock)
+	t.mu.Lock()
+	t.lastSize = info.Size()
+	t.lastModTime = info.ModTime()
+	t.mu.Unlock()
+
+	return nil
+}
+
+// applyLine adds one transcript line to the session. Subagent lines count towards
+// the totals only: the cache events and countdown describe the main conversation.
+func (t *SessionTracker) applyLine(line string, sub bool) {
+	if !strings.Contains(line, `"usage"`) {
+		return
 	}
 
-	// Parse new lines
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), daemon.config.MaxScanBufferSize) // start at 64KB, grow up to --max-scan-buffer
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.Contains(line, `"usage"`) {
-			continue
-		}
+	var data map[string]interface{}
+	if err := json.Unmarshal([]byte(line), &data); err != nil {
+		return
+	}
 
-		var data map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &data); err != nil {
-			continue
+	// Extract timestamp from JSONL line (ISO 8601)
+	var lineTimestamp time.Time
+	if ts, ok := data["timestamp"].(string); ok {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			lineTimestamp = parsed
+		} else if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+			lineTimestamp = parsed
 		}
+	}
+	hasTimestamp := !lineTimestamp.IsZero()
+	if !hasTimestamp {
+		lineTimestamp = time.Now() // fallback if no timestamp in line
+	}
 
-		// Extract timestamp from JSONL line (ISO 8601)
-		var lineTimestamp time.Time
-		if ts, ok := data["timestamp"].(string); ok {
-			if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-				lineTimestamp = parsed
-			} else if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
-				lineTimestamp = parsed
-			}
+	// Extract usage data
+	var usage map[string]interface{}
+	var msgID, model string
+	if msg, ok := data["message"].(map[string]interface{}); ok {
+		usage, _ = msg["usage"].(map[string]interface{})
+		if id, ok := msg["id"].(string); ok {
+			msgID = id
 		}
-		if lineTimestamp.IsZero() {
-			lineTimestamp = time.Now() // fallback if no timestamp in line
-		}
+		model, _ = msg["model"].(string)
+	}
+	if usage == nil {
+		usage, _ = data["usage"].(map[string]interface{})
+	}
+	if usage == nil {
+		return
+	}
 
-		// Extract usage data
-		var usage map[string]interface{}
-		var msgID string
-		if msg, ok := data["message"].(map[string]interface{}); ok {
-			usage, _ = msg["usage"].(map[string]interface{})
-			if id, ok := msg["id"].(string); ok {
-				msgID = id
-			}
-		}
-		if usage == nil {
-			usage, _ = data["usage"].(map[string]interface{})
-		}
-		if usage == nil {
-			continue
-		}
-
-		// Dedupe by API message id: the transcript logs the same message
-		// (msg_ id) 2-3x; without this, token totals inflate ~2-3x.
-		if msgID != "" {
-			t.mu.Lock()
-			if t.seenMessageIDs[msgID] {
-				t.mu.Unlock()
-				continue
-			}
-			t.seenMessageIDs[msgID] = true
-			t.mu.Unlock()
-		}
-
-		// Extract token values
-		var cacheRead, cacheCreate int64
-		if val, ok := usage["cache_read_input_tokens"].(float64); ok {
-			cacheRead = int64(val)
-		}
-		if val, ok := usage["cache_creation_input_tokens"].(float64); ok {
-			cacheCreate = int64(val)
-		}
-
-		// Extract cache tier breakdown
-		var tier5m, tier1h int64
-		if cacheCreation, ok := usage["cache_creation"].(map[string]interface{}); ok {
-			if val, ok := cacheCreation["ephemeral_5m_input_tokens"].(float64); ok {
-				tier5m = int64(val)
-			}
-			if val, ok := cacheCreation["ephemeral_1h_input_tokens"].(float64); ok {
-				tier1h = int64(val)
-			}
-		}
-
-		// Extract web search/fetch counts
-		var webSearch, webFetch int64
-		if serverToolUse, ok := usage["server_tool_use"].(map[string]interface{}); ok {
-			if val, ok := serverToolUse["web_search_requests"].(float64); ok {
-				webSearch = int64(val)
-			}
-			if val, ok := serverToolUse["web_fetch_requests"].(float64); ok {
-				webFetch = int64(val)
-			}
-		}
-
-		// Update totals first
+	// Dedupe by API message id: the transcript logs the same message
+	// (msg_ id) 2-3x; without this, token totals inflate ~2-3x.
+	if msgID != "" {
 		t.mu.Lock()
-		if val, ok := usage["input_tokens"].(float64); ok {
-			t.usage.InputTokens += int64(val)
+		if t.seenMessageIDs[msgID] {
+			t.mu.Unlock()
+			return
 		}
-		if val, ok := usage["output_tokens"].(float64); ok {
-			t.usage.OutputTokens += int64(val)
-		}
-
-		// Update token counts
-		t.usage.CacheReadTokens += cacheRead
-		t.usage.CacheCreateTokens += cacheCreate
-		t.usage.CacheTier5mTokens += tier5m
-		t.usage.CacheTier1hTokens += tier1h
-		t.usage.WebSearchCount += webSearch
-		t.usage.WebFetchCount += webFetch
-
-		// Track the last individual cache create value (not cumulative)
-		t.lastCacheCreateTokens = cacheCreate
-		t.lastCacheTier5mTokens = tier5m
-		t.lastCacheTier1hTokens = tier1h
-
-		// Detect cache events (same logic as analyze_transcript.py)
-		// Priority: INVALIDATION > START > READ > GREW
-		if t.prevCacheReadTokens > 0 && cacheRead < t.prevCacheReadTokens {
-			drop := t.prevCacheReadTokens - cacheRead
-			if drop >= daemon.config.CacheDropThreshold {
-				t.cacheInvalidatedAt = lineTimestamp
-				t.lastCacheEvent = fmt.Sprintf("🔄 INVALIDATION (↓%s)", formatTokens(drop))
-				t.invalidationCount++
-				t.totalTokensInvalidated += drop
-				logger.Printf("Cache invalidation detected for %s: %d tokens dropped (was %d, now %d)",
-					t.path, drop, t.prevCacheReadTokens, cacheRead)
-			}
-		} else if cacheCreate > 0 && t.prevCacheCreateTokens == 0 {
-			t.lastCacheEvent = "🆕 CACHE START"
-		} else if cacheRead > 0 && t.prevCacheReadTokens == 0 {
-			t.lastCacheEvent = "⚡ CACHE READ"
-		} else if cacheRead > t.prevCacheReadTokens && t.prevCacheReadTokens > 0 {
-			increase := cacheRead - t.prevCacheReadTokens
-			if increase >= 1000 {
-				t.lastCacheEvent = fmt.Sprintf("📈 GREW (+%s)", formatTokens(increase))
-			}
-		}
-
-		// Update previous values for next comparison
-		t.prevCacheReadTokens = cacheRead
-		t.prevCacheCreateTokens = cacheCreate
-
-		// Track when cache was last read (for TTL countdown)
-		// Uses transcript timestamp for accuracy instead of daemon wall-clock
-		// Any cache read refreshes the 5m TTL, even if token count unchanged
-		if cacheRead > 0 {
-			t.lastCacheReadTime = lineTimestamp
-		}
-
-		// Update last cache read value
-		if cacheRead > 0 {
-			t.lastCacheReadTokens = cacheRead
-		}
-
+		t.seenMessageIDs[msgID] = true
 		t.mu.Unlock()
 	}
 
-	if err := scanner.Err(); err != nil {
-		return err
+	// Extract token values
+	var cacheRead, cacheCreate int64
+	if val, ok := usage["cache_read_input_tokens"].(float64); ok {
+		cacheRead = int64(val)
+	}
+	if val, ok := usage["cache_creation_input_tokens"].(float64); ok {
+		cacheCreate = int64(val)
 	}
 
-	// Update tracking info
-	t.lastSize = info.Size()
-	t.lastModTime = info.ModTime()
+	// Extract cache tier breakdown
+	var tier5m, tier1h int64
+	if cacheCreation, ok := usage["cache_creation"].(map[string]interface{}); ok {
+		if val, ok := cacheCreation["ephemeral_5m_input_tokens"].(float64); ok {
+			tier5m = int64(val)
+		}
+		if val, ok := cacheCreation["ephemeral_1h_input_tokens"].(float64); ok {
+			tier1h = int64(val)
+		}
+	}
 
-	return nil
+	// Extract web search/fetch counts
+	var webSearch, webFetch int64
+	if serverToolUse, ok := usage["server_tool_use"].(map[string]interface{}); ok {
+		if val, ok := serverToolUse["web_search_requests"].(float64); ok {
+			webSearch = int64(val)
+		}
+		if val, ok := serverToolUse["web_fetch_requests"].(float64); ok {
+			webFetch = int64(val)
+		}
+	}
+
+	// Update totals first
+	t.mu.Lock()
+	if model != "" && model != "<synthetic>" {
+		info := classifyModel(model)
+		if !sub {
+			t.lastModel = info
+		}
+		t.modelsSeen[info.Real] = true
+		if !info.Anthropic {
+			t.nonAnthropicSeen = true
+		}
+	}
+	if hasTimestamp && (t.firstTimestamp.IsZero() || lineTimestamp.Before(t.firstTimestamp)) {
+		t.firstTimestamp = lineTimestamp
+	}
+	if val, ok := usage["input_tokens"].(float64); ok {
+		t.usage.InputTokens += int64(val)
+	}
+	if val, ok := usage["output_tokens"].(float64); ok {
+		t.usage.OutputTokens += int64(val)
+	}
+
+	// Update token counts
+	t.usage.CacheReadTokens += cacheRead
+	t.usage.CacheCreateTokens += cacheCreate
+	t.usage.CacheTier5mTokens += tier5m
+	t.usage.CacheTier1hTokens += tier1h
+	t.usage.WebSearchCount += webSearch
+	t.usage.WebFetchCount += webFetch
+
+	if sub {
+		if val, ok := usage["input_tokens"].(float64); ok {
+			t.subUsage.InputTokens += int64(val)
+		}
+		if val, ok := usage["output_tokens"].(float64); ok {
+			t.subUsage.OutputTokens += int64(val)
+		}
+		t.subUsage.CacheReadTokens += cacheRead
+		t.subUsage.CacheCreateTokens += cacheCreate
+		t.mu.Unlock()
+		return
+	}
+
+	// A line with no prompt tokens (an error notice, say) reached no model: it
+	// says nothing about the cache and must not look like a lost one.
+	var input int64
+	if val, ok := usage["input_tokens"].(float64); ok {
+		input = int64(val)
+	}
+	prompt := input + cacheRead + cacheCreate
+	if prompt == 0 || model == "<synthetic>" {
+		t.mu.Unlock()
+		return
+	}
+	served := ""
+	if model != "" {
+		served = classifyModel(model).Real
+	}
+
+	// Track the last individual cache create value (not cumulative)
+	t.lastCacheCreateTokens = cacheCreate
+	t.lastCacheTier5mTokens = tier5m
+	t.lastCacheTier1hTokens = tier1h
+
+	// Detect cache events (same logic as analyze_transcript.py)
+	// Priority: INVALIDATION > START > READ > GREW
+	if t.prevCacheReadTokens > 0 && cacheRead < t.prevCacheReadTokens {
+		drop := t.prevCacheReadTokens - cacheRead
+		if drop >= daemon.config.CacheDropThreshold {
+			t.cacheInvalidatedAt = lineTimestamp
+			t.lastCacheEvent = fmt.Sprintf("🔄 INVALIDATION (↓%s)", formatTokens(drop))
+			t.invalidationCount++
+			t.totalTokensInvalidated += drop
+			t.misses.recordMiss(t.prevRequest, served, lineTimestamp, cacheRead, input+cacheCreate, t.cacheTTL)
+			logger.Printf("Cache invalidation detected for %s: %d tokens dropped (was %d, now %d)",
+				t.path, drop, t.prevCacheReadTokens, cacheRead)
+		}
+	} else if cacheCreate > 0 && t.prevCacheCreateTokens == 0 {
+		t.lastCacheEvent = "🆕 CACHE START"
+	} else if cacheRead > 0 && t.prevCacheReadTokens == 0 {
+		t.lastCacheEvent = "⚡ CACHE READ"
+	} else if cacheRead > t.prevCacheReadTokens && t.prevCacheReadTokens > 0 {
+		increase := cacheRead - t.prevCacheReadTokens
+		if increase >= 1000 {
+			t.lastCacheEvent = fmt.Sprintf("📈 GREW (+%s)", formatTokens(increase))
+		}
+	}
+
+	// Update previous values for next comparison
+	t.prevRequest = cacheRequest{model: served, at: lineTimestamp, prompt: prompt}
+	t.prevCacheReadTokens = cacheRead
+	t.prevCacheCreateTokens = cacheCreate
+
+	// The countdown restarts whenever an entry is written or read; the lifetime
+	// comes from the latest write, because reads carry no tier.
+	if cacheRead > 0 || cacheCreate > 0 {
+		t.lastCacheReadTime = lineTimestamp
+	}
+	if tier1h > 0 {
+		t.cacheTTL = 3600
+	} else if tier5m > 0 {
+		t.cacheTTL = 300
+	}
+
+	// Update last cache read value
+	if cacheRead > 0 {
+		t.lastCacheReadTokens = cacheRead
+	}
+
+	t.mu.Unlock()
 }
 
 func (t *SessionTracker) watchLoop() {
@@ -802,4 +907,11 @@ func (d *Daemon) idleShutdownLoop() {
 			return
 		}
 	}
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
 }

@@ -3,7 +3,8 @@ import { readFileSync } from 'fs';
 import { execSync, spawn } from 'child_process';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
+import http from 'http';
 
 // Read JSON from stdin
 const input = JSON.parse(readFileSync(0, 'utf-8'));
@@ -32,6 +33,7 @@ const {
 // Configuration
 const DAEMON_PORT = 7777;
 const DAEMON_PATH = join(homedir(), '.claude', 'token-tracker');
+const SOCKET_PATH = join(homedir(), '.claude', 'token-tracker.sock'); // private: gateway keys go only here
 const DAEMON_TIMEOUT = '5m';
 const DAEMON_LOG_LEVEL = 'silent';
 const HEALTH_TIMEOUT = 200;
@@ -44,6 +46,7 @@ const RETRY_DELAY = 100;
 // Path Truncation Configuration
 const PATH_MAX_LENGTH = 40;
 const PATH_SHORTEN_STRATEGY = true;
+const BRANCH_MAX_LENGTH = 32;    // longer branch names keep their start and end
 
 // Cache TTL Countdown Configuration
 const CACHE_TTL_COUNTDOWN = true;  // set to false to hide the countdown
@@ -85,7 +88,11 @@ function startDaemon() {
       '--log-level', DAEMON_LOG_LEVEL
     ], {
       detached: true,
-      stdio: 'ignore'
+      stdio: 'ignore',
+      // The daemon serves every session, so this one's tokens stay out of it
+      env: Object.fromEntries(['HOME', 'PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR']
+        .filter((name) => process.env[name])
+        .map((name) => [name, process.env[name]]))
     }).unref();
     return true;
   } catch {
@@ -93,9 +100,64 @@ function startDaemon() {
   }
 }
 
+// The proxy this instance would use for the gateway, honouring NO_PROXY
+function proxyFor(url) {
+  const env = process.env;
+  const host = url.hostname.toLowerCase();
+  const bypass = (env.NO_PROXY || env.no_proxy || '').split(',')
+    .map((entry) => entry.trim().toLowerCase().replace(/:\d+$/, '').replace(/^\*?\./, ''))
+    .filter(Boolean)
+    .some((entry) => entry === '*' || host === entry || host.endsWith(`.${entry}`));
+  if (bypass) return '';
+  return url.protocol === 'https:'
+    ? env.HTTPS_PROXY || env.https_proxy || ''
+    : env.HTTP_PROXY || env.http_proxy || '';
+}
+
+// Which gateway and key this instance uses, for the daemon to ask it for the
+// session's spend. Nothing for a direct Anthropic connection, or when the key
+// comes from apiKeyHelper (it is not in the environment then).
+function gatewayHeaders() {
+  const base = process.env.ANTHROPIC_BASE_URL || '';
+  const key = process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || '';
+  try {
+    const url = new URL(base);
+    if (!key || url.hostname === 'api.anthropic.com') return {};
+    const proxy = proxyFor(url);
+    return { 'X-Gateway-Base-Url': base, 'X-Gateway-Key': key, ...(proxy && { 'X-Gateway-Proxy': proxy }) };
+  } catch {
+    return {};
+  }
+}
+
+function socketGet(path, headers, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      const req = http.request({ socketPath: SOCKET_PATH, path, headers, timeout: timeoutMs }, (res) => {
+        let body = '';
+        res.setEncoding('utf-8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('error', () => resolve(null));
+        res.on('end', () => {
+          try { resolve(res.statusCode === 200 ? JSON.parse(body) : null); } catch { resolve(null); }
+        });
+      });
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+      req.on('error', () => resolve(null));
+      req.end();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 // Helper function to fetch tokens from daemon
 async function fetchTokensFromDaemon(path) {
-  const { state, data } = await daemonGet(`/tokens?path=${encodeURIComponent(path)}`, TOKENS_TIMEOUT);
+  const query = `/tokens?path=${encodeURIComponent(path)}`;
+  const viaSocket = await socketGet(query, gatewayHeaders(), TOKENS_TIMEOUT);
+  if (viaSocket) return viaSocket;
+  // No private socket (an older daemon): the local port never gets a key
+  const { state, data } = await daemonGet(query, TOKENS_TIMEOUT);
   return state === 'ok' ? data : null;
 }
 
@@ -103,12 +165,20 @@ async function fetchTokensFromDaemon(path) {
 let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheCreate = 0, lastCacheCreate = 0;
 let cacheTier5m = 0, cacheTier1h = 0, lastTier5m = 0, lastTier1h = 0;
 let webSearchCount = 0, webFetchCount = 0;
-let invalidationCount = 0, totalTokensInvalidated = 0;
+let invalidationCount = 0;
 let tokenStatus = 'ok'; // 'ok', 'starting', 'unavailable'
-let cacheRebuilding = false;
 let cacheEvent = '';
+let gatewayUsd = null;        // what the gateway recorded for this session, when it can say
+let nonAnthropicSeen = false; // Claude Code has no price for other providers' models
 let cacheLastReadTimestamp = 0;
 let cacheTTLOffset = 20;
+let cacheTTL = 300;          // seconds; the daemon reports 3600 once the session writes 1h entries
+let cacheTTLApplies = true;  // Anthropic lifetimes say nothing about other providers' caches
+let subagentsRunning = 0, subagentsTotal = 0;
+let subagentsInput = 0, subagentsOutput = 0, subagentsCacheRead = 0;
+let cacheTier = 0;           // lifetime of the latest cache write, 0 when the provider reports none
+let missRewritten = 0, lastMissTokens = 0, lastMissCause = '', lastMissAt = 0;
+const MISS_ALERT_SECONDS = 300;  // how long the latest miss and its cause stay on show
 
 if (transcriptPath) {
   let tokens = null;
@@ -156,12 +226,25 @@ if (transcriptPath) {
     lastTier1h = tokens.last_cache_tier_1h_tokens || 0;
     webSearchCount = tokens.web_search_count || 0;
     webFetchCount = tokens.web_fetch_count || 0;
-    cacheRebuilding = tokens.cache_rebuilding || false;
     cacheEvent = tokens.cache_event || '';
+    const gatewayCost = tokens.gateway_cost;
+    if (gatewayCost?.state === 'ok' && gatewayCost.rows > 0) gatewayUsd = gatewayCost.usd;
+    nonAnthropicSeen = tokens.non_anthropic_seen || false;
     invalidationCount = tokens.invalidation_count || 0;
-    totalTokensInvalidated = tokens.total_tokens_invalidated || 0;
     cacheLastReadTimestamp = tokens.cache_last_read_timestamp || 0;
     cacheTTLOffset = tokens.cache_ttl_offset_seconds || 20;
+    cacheTTL = tokens.cache_ttl_seconds || 300;
+    cacheTTLApplies = !tokens.model || tokens.model_anthropic !== false;
+    subagentsRunning = tokens.subagents_running || 0;
+    subagentsTotal = tokens.subagents_total || 0;
+    subagentsInput = (tokens.subagents_input_tokens || 0) + (tokens.subagents_cache_create || 0);
+    subagentsOutput = tokens.subagents_output_tokens || 0;
+    subagentsCacheRead = tokens.subagents_cache_read || 0;
+    cacheTier = tokens.cache_ttl_seconds || 0;
+    missRewritten = tokens.miss_rewritten_tokens || 0;
+    lastMissTokens = tokens.last_miss_tokens || 0;
+    lastMissCause = tokens.last_miss_cause || '';
+    lastMissAt = tokens.last_miss_timestamp || 0;
   } else if (tokenStatus === 'starting') {
     // Keep starting status
   } else {
@@ -241,6 +324,7 @@ function formatDuration(ms) {
   const sec = Math.floor(ms / 1000);
   const m = Math.floor(sec / 60);
   const s = sec % 60;
+  if (m >= 60) return `${Math.floor(m / 60)}h${(m % 60).toString().padStart(2, '0')}m`;
   return `${m}m${s.toString().padStart(2, '0')}s`;
 }
 
@@ -280,41 +364,54 @@ function progressBar(pct) {
 // ── Dim placeholder helper ──────────────────────────────────────────────────
 const na = (label) => `${dim}${label}${reset}`;
 
+// Token indicator — only show source marker when we actually fetched data
+const indicator = !transcriptPath ? '' : tokenStatus === 'ok' ? 'ᵈ' : '';
+
 // ── Build Line 1 ───────────────────────────────────────────────────────────
-// model │ ctx size │ agent │ cost │ duration (API: api_dur) │ session_id │ path │ git
+// model │ ctx size │ subagents │ agent (--agent only) │ cost │ session_id │ folder │ git
 const line1Parts = [];
 
 // Model name — padded to 14 chars so model(14) + sep(3) + ctx(8) = 25 = progress bar width
 line1Parts.push(`${dim}${model.padEnd(14)}${reset}`);
 
 // Context window size
-line1Parts.push(`${esc('38;5;245')}${ctxLabel} ctx${reset}`);
+line1Parts.push(`${esc('38;5;245')}${`${ctxLabel} ctx`.padEnd(8)}${reset}`);
 
-// Agent name — always present
-line1Parts.push(agentName
-  ? `${esc('38;5;141')}🤖 ${agentName}${reset}`
-  : na('🤖 —'));
+// Subagents: running/total, then their share of the token figures below. It sits
+// here so that it starts in the same column as those figures on line 2.
+if (subagentsTotal > 0) {
+  const share = `⚡${fmt(subagentsCacheRead)} ${fmt(subagentsInput)}↓ ${fmt(subagentsOutput)}↑${indicator}`;
+  const head = `🤖 ${subagentsRunning}/${subagentsTotal}:`;
+  line1Parts.push(subagentsRunning > 0
+    ? `${esc('38;5;141')}${head} ${share}${reset}`
+    : na(`${head} ${share}`));
+}
 
-// Cost
-line1Parts.push(`${esc('38;5;226')}$${cost.toFixed(4)}${reset}`);
+// Agent name, only in --agent sessions; subagents have their own block on line 2
+if (agentName) line1Parts.push(`${esc('38;5;141')}🤖 ${agentName}${reset}`);
 
-// Duration with API duration — always show both slots
-line1Parts.push(apiDurationMs > 0
-  ? `${esc('38;5;141')}${durationStr} ${dim}(API: ${apiDurationStr})${reset}`
-  : `${esc('38;5;141')}${durationStr} ${dim}(API: —)${reset}`);
+// Cost: the gateway's own record when it can say. Otherwise Claude Code's figure,
+// marked "~…ᵉ" once a non-Claude model was used, since it can be several times off.
+line1Parts.push(gatewayUsd !== null
+  ? `${esc('38;5;226')}$${gatewayUsd.toFixed(4)}ᵍʷ${reset}`
+  : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
 
 // Session ID — always present, full length
 line1Parts.push(sessionId
   ? `${dim}${sessionId}${reset}`
   : na('no session'));
 
-// Path — show "." when empty
-line1Parts.push(`${esc('38;5;39')}${relPath || '.'}${reset}`);
+// Path — the folder name when at the project root
+const folder = !relPath || relPath === '.' ? basename(cwd) || '.' : relPath;
+line1Parts.push(`${esc('38;5;39')}${folder}${reset}`);
 
-// Git branch — always present
-line1Parts.push(gitBranch
-  ? `${esc('38;5;214')} ${gitBranch}${reset}${esc('38;5;196')}${gitStatus}${reset}`
-  : na(' —'));
+// Git branch — only inside a repository
+if (gitBranch) {
+  const branch = gitBranch.length <= BRANCH_MAX_LENGTH
+    ? gitBranch
+    : `${gitBranch.slice(0, BRANCH_MAX_LENGTH - 13)}…${gitBranch.slice(-12)}`;
+  line1Parts.push(`${esc('38;5;214')} ${branch}${reset}${esc('38;5;196')}${gitStatus}${reset}`);
+}
 
 const line1 = line1Parts.join(sep);
 
@@ -325,8 +422,6 @@ const line2Parts = [];
 // Progress bar — always present
 line2Parts.push(progressBar(usedPct));
 
-// Token indicator — only show source marker when we actually fetched data
-const indicator = !transcriptPath ? '' : tokenStatus === 'ok' ? 'ᵈ' : '';
 
 // Input/Output tokens — always present
 if (tokenStatus === 'starting') {
@@ -340,9 +435,10 @@ if (tokenStatus === 'starting') {
   line2Parts.push(na('🗂  —'));
   line2Parts.push(na('—'));
 } else {
-  // Input/Output — always show (0 if no data)
+  // Input/Output — always show (0 if no data). Input is everything sent that was
+  // not already cached: uncached input plus cache writes. Reads are under ⚡.
   line2Parts.push(
-    `${esc('38;5;33')}${fmt(totalInput)}↓${reset} ${esc('38;5;213')}${fmt(totalOutput)}↑${indicator}${reset}`
+    `${esc('38;5;33')}${fmt(totalInput + totalCacheCreate)}↓${reset} ${esc('38;5;213')}${fmt(totalOutput)}↑${indicator}${reset}`
   );
 
   // Cache net efficiency — always present
@@ -350,15 +446,15 @@ if (tokenStatus === 'starting') {
     ? `${esc('38;5;99')}⚡ ${fmt(totalCacheRead)} (${cacheNetEff}%)${indicator}${reset}`
     : na(`⚡ — (—%)${indicator}`));
 
-  // Cache write: last per-tier + total — always present
+  // Cache write: last request (with the lifetime this session uses) + total
   if (totalCacheCreate > 0) {
-    const last5m = lastTier5m > 0 ? `+${fmt(lastTier5m)}` : '0';
-    const last1h = lastTier1h > 0 ? `+${fmt(lastTier1h)}` : '0';
+    const last = lastCacheCreate > 0 ? `+${fmt(lastCacheCreate)}` : '0';
+    const tier = cacheTier && cacheTTLApplies ? ` ${dim}(${cacheTier >= 3600 ? '1h' : '5m'})${reset}` : '';
     line2Parts.push(
-      `${esc('38;5;147')}🗂  ${last5m} ${dim}(5m)${reset}  ${esc('38;5;147')}${last1h} ${dim}(1h)${reset} ${dim}/${reset} ${esc('38;5;147')}${fmt(totalCacheCreate)}${indicator}${reset}`
+      `${esc('38;5;147')}🗂  ${last}${reset}${tier} ${dim}/${reset} ${esc('38;5;147')}${fmt(totalCacheCreate)}${indicator}${reset}`
     );
   } else {
-    line2Parts.push(na(`🗂  0 (5m)  0 (1h) / 0${indicator}`));
+    line2Parts.push(na(`🗂  0 / 0${indicator}`));
   }
 
   // Cache event — always present
@@ -369,17 +465,26 @@ if (tokenStatus === 'starting') {
     else if (cacheEvent.startsWith('🆕')) evtColor = '38;5;226';  // yellow for start
     else if (cacheEvent.startsWith('⚡')) evtColor = '38;5;82';   // green for read
     else if (cacheEvent.startsWith('📈')) evtColor = '38;5;51';   // cyan for growth
-    line2Parts.push(`${esc(evtColor)}${cacheEvent}${reset}`);
+    line2Parts.push(`${esc(evtColor)}${cacheEvent}${indicator}${reset}`);
   } else {
     line2Parts.push(na('no event'));
   }
 
+  // Cache misses — only once there was one. Just after it: what was sent again
+  // and why, in red. Later: how many, and the total sent again.
+  if (invalidationCount > 0) {
+    const recent = lastMissAt > 0 && Math.floor(Date.now() / 1000) - lastMissAt < MISS_ALERT_SECONDS;
+    line2Parts.push(recent
+      ? `${esc('38;5;196')}💥 ${fmt(lastMissTokens)} ${lastMissCause}${indicator}${reset}`
+      : na(`💥 ${invalidationCount}× ${fmt(missRewritten)}${indicator}`));
+  }
+
   // Cache TTL countdown — optional, toggle via CACHE_TTL_COUNTDOWN
   if (CACHE_TTL_COUNTDOWN) {
-    if (cacheLastReadTimestamp > 0) {
+    if (cacheTTLApplies && cacheLastReadTimestamp > 0) {
       const nowSec = Math.floor(Date.now() / 1000);
       const age = nowSec - cacheLastReadTimestamp;
-      const ttl = 300 - cacheTTLOffset;
+      const ttl = cacheTTL - cacheTTLOffset;
       const remaining = ttl - age;
 
       let ttlColor, ttlText;
@@ -389,25 +494,31 @@ if (tokenStatus === 'starting') {
       } else {
         const mins = Math.floor(remaining / 60);
         const secs = remaining % 60;
-        ttlText = `⏱ ${mins}m${secs.toString().padStart(2, '0')}s`;
+        ttlText = remaining >= 600
+          ? `⏱ ${mins}m`
+          : `⏱ ${mins}m${secs.toString().padStart(2, '0')}s`;
 
-        if (remaining > 120)      ttlColor = '38;5;82';   // green > 2min
-        else if (remaining > 60)  ttlColor = '38;5;226';  // yellow 1-2min
-        else                      ttlColor = '38;5;196';  // red < 1min
+        // Same shares of the lifetime for 5m (2min, 1min) and 1h (24min, 12min)
+        if (remaining > cacheTTL * 0.4)       ttlColor = '38;5;82';   // green
+        else if (remaining > cacheTTL * 0.2)  ttlColor = '38;5;226';  // yellow
+        else                                  ttlColor = '38;5;196';  // red
       }
-      line2Parts.push(`${esc(ttlColor)}${ttlText}${reset}`);
+      line2Parts.push(`${esc(ttlColor)}${ttlText}${indicator}${reset}`);
     } else {
       line2Parts.push(na('⏱ —'));
     }
   }
 }
 
-// Web search/fetch — always present
+// Web search/fetch — only when used
 if (webSearchCount > 0 || webFetchCount > 0) {
   line2Parts.push(`${esc('38;5;117')}🔍 ${webSearchCount}  📥 ${webFetchCount}${reset}`);
-} else {
-  line2Parts.push(na('🔍 0  📥 0'));
 }
+
+// Duration with API duration — a session total, like the lines changed beside it
+line2Parts.push(apiDurationMs > 0
+  ? `${esc('38;5;141')}${durationStr} ${dim}(API: ${apiDurationStr})${reset}`
+  : `${esc('38;5;141')}${durationStr} ${dim}(API: —)${reset}`);
 
 // Lines added/removed — always present
 if (linesAdded > 0 || linesRemoved > 0) {
@@ -416,7 +527,7 @@ if (linesAdded > 0 || linesRemoved > 0) {
   line2Parts.push(na('+0 -0'));
 }
 
-// 200k warning — only shown when active (this is a warning, not a slot)
+// 200k warning — only shown when active (some models price longer prompts differently)
 if (exceeds200k) {
   line2Parts.push(`${esc('38;5;196')}⚠200k${reset}`);
 }

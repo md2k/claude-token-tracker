@@ -1,26 +1,34 @@
 # Claude Token Counter
 
-A lightweight Go daemon that tracks token usage for Claude Code sessions in real-time.
+A lightweight Go daemon and status line for Claude Code: live token and cache figures, what lost cache cost you, subagent usage, and the real session cost behind a LiteLLM gateway.
 
-<img width="1551" height="90" alt="Claude Token Counter statusline" src="docs/statusline.png" />
+<img width="1386" height="39" alt="Claude Token Counter statusline" src="docs/statusline.png" />
 
 ## Features
 
-- **Real-time token tracking** from Claude Code transcript files
-- **In-memory caching** for ultra-fast statusline queries (~1-2ms)
-- **Incremental parsing** - only processes new content
-- **Cache invalidation detection** - alerts when prompt cache expires and rebuilds
-- **Cache TTL countdown** - real-time countdown showing time until cache expiration with color-coded alerts
-- **Intelligent path truncation** - Powerlevel10k-style directory shortening
-- **Auto-cleanup** of inactive sessions
-- **Graceful shutdown** after idle timeout (default: 10 minutes)
-- **HTTP API** for easy integration
-- **Detailed metrics** including parse times and file statistics
-- **Transcript analyzer** - Python script for detailed per-message analysis, cache events, and cost tracking
+- **Token and cache figures** from the transcript, subagents included
+- **Subagents** running/total, with their own share of the tokens
+- **Cache misses** - how often the cache was lost, how much was sent again, and why (model switch, idle)
+- **Cache TTL countdown** - follows the 5-minute or 1-hour lifetime the session actually uses
+- **Real cost behind a LiteLLM gateway**, read from its spend records
+- **Incremental parsing** and in-memory state; the status line queries the daemon
+- **Auto-start and auto-stop** of the daemon
+- **HTTP API** and a **transcript analyzer** script
+
+## What is supported
+
+| Setup | Tokens and cache | Cost shown |
+|---|---|---|
+| Anthropic API or subscription | yes | Claude Code's figure |
+| LiteLLM gateway, key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` | yes | the gateway's record, `ᵍʷ` |
+| LiteLLM gateway, key from `apiKeyHelper` | yes | Claude Code's figure; `~…ᵉ` with non-Claude models. Gateway cost is not supported yet |
+| Other gateways | yes | Claude Code's figure; `~…ᵉ` with non-Claude models |
+
+Developed on macOS; other systems are untested. Gateway cost was tested with LiteLLM 1.115.1 and needs its database spend logs.
 
 ## Requirements
 
-- Go 1.16+ (for building)
+- Go 1.25+ (for building)
 - Node.js 18+ (the statusline queries the daemon with built-in `fetch`)
 - Claude Code CLI
 - A Nerd Font for proper icon display (recommended: [MesloLGS NF](https://github.com/romkatv/powerlevel10k#meslo-nerd-font-patched-for-powerlevel10k))
@@ -31,8 +39,8 @@ A lightweight Go daemon that tracks token usage for Claude Code sessions in real
 
 ```bash
 # Clone the repository
-git clone https://github.com/md2k/claude-token-counter.git
-cd claude-token-counter
+git clone https://github.com/md2k/claude-token-tracker.git
+cd claude-token-tracker
 
 # Build and install (automatically detects ~/.claude directory)
 make install
@@ -48,12 +56,12 @@ The `make install` command will:
 
 ```bash
 # Clone the repository
-git clone https://github.com/md2k/claude-token-counter.git
-cd claude-token-counter
+git clone https://github.com/md2k/claude-token-tracker.git
+cd claude-token-tracker
 
 # Build the daemon
 make build
-# or: go build -o token-tracker main.go
+# or: go build -o token-tracker .
 
 # Install daemon and statusline script to ~/.claude directory
 mkdir -p ~/.claude
@@ -125,11 +133,11 @@ curl http://localhost:7777/shutdown
 --idle-timeout <duration>      Daemon idle shutdown timeout (default: 10m)
                               Daemon stops if no requests for this duration
                               Examples: 10m, 1h, never
---cache-rebuild-alert <duration> Duration to show cache rebuild alert (default: 60s)
-                              Shows 🔄 icon for this duration after cache invalidation
+--cache-rebuild-alert <duration> How long /tokens reports cache_rebuilding after an
+                              invalidation (default: 60s); the bundled statusline does not use it
                               Examples: 30s, 60s, 90s
 --cache-ttl-offset <duration>  Safety margin for cache TTL countdown (default: 10s)
-                              Subtracted from 5-minute TTL for conservative countdown
+                              Subtracted from the cache lifetime (5m or 1h) for conservative countdown
                               Examples: 10s, 20s, 30s
 --cache-drop-threshold <tokens> Token count drop to detect cache invalidation (default: 10000)
                               Detects checkpoint-based cache expiration
@@ -191,6 +199,12 @@ curl http://localhost:7777/shutdown
   - `cache_rebuilding`: Boolean indicating if cache is currently rebuilding
   - `cache_last_read_timestamp`: Unix timestamp of last cache read, sourced from transcript timestamps for accuracy (0 if no active cache)
   - `cache_ttl_offset_seconds`: Configured safety margin for TTL countdown (default: 10s)
+  - `miss_rewritten_tokens`, `last_miss_tokens`, `last_miss_cause`, `last_miss_timestamp`: tokens sent again after lost cache, and why
+  - `cache_ttl_seconds`: Lifetime of the latest cache write (300 or 3600, 0 if none)
+  - `subagents_running`, `subagents_total`: Subagents of this session
+  - `model`, `model_anthropic`: Model of the latest main-conversation message
+  - `gateway_cost`: `{state, usd, rows, as_of}`, state one of `none`, `pending`, `ok`, `unavailable`. Filled only through the private socket
+  - `subagents_input_tokens`, `subagents_output_tokens`, `subagents_cache_read`, `subagents_cache_create`: the subagents' share of the totals
   - `invalidation_count`: Number of cache invalidations detected (drops ≥ 10k tokens)
   - `total_tokens_invalidated`: Sum of all cache_read drops across invalidations
 
@@ -234,100 +248,94 @@ curl http://localhost:7777/shutdown
 
 ## Statusline Layout
 
-The statusline uses a 2-line layout with all sections always visible (dim placeholders when N/A).
+Two lines. Line 1 says who and where, line 2 what the session is doing.
 
-**Line 1 — Identity, Context, Cost & Location**
 ```
-Opus 4.6       │ 200k ctx │ 🤖 agent │ $17.42 │ 98m56s (API: 32m10s) │ 01fe6720-f91b-4cb6-80d5-81f9016365a7 │ ~/g/F/a/chatplace │  main ✚2
-```
-
-**Line 2 — Progress Bar, Tokens, Cache & Metrics**
-```
-▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  51% │ 818↓ 27.1k↑ᵈ │ ⚡ 12.6m (97.1%)ᵈ │ 🗂  +1.7k (5m)  0 (1h) / 1.7mᵈ │ 📈 GREW (+1.3k) │ ⏱ 4m12s │ 🔍 0  📥 0 │ +431 -273
+Sonnet 5.6     │ 1m ctx   │ 🤖 0/2: ⚡5.1m 299.5k↓ 56.3k↑ᵈ │ $18.9052ᵍʷ │ 01fe6720-f91b-4cb6-80d5-81f9016365a7 │ /projects/go/claude-token-tracker │  feat/gateway-aware-cost
+▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  47% │ 1.4m↓ 478.8k↑ᵈ │ ⚡ 71.5m (98.1%)ᵈ │ 🗂  +497 (1h) / 1.4mᵈ │ 📈 GREW (+12.6k)ᵈ │ 💥 3× 538.4kᵈ │ ⏱ 59mᵈ │ 21h23m (API: 1h03m) │ +1174 -14 │ ⚠200k
 ```
 
-### Line 1 — Section by Section
+### Markers: where a value comes from
+
+| Marker | Meaning |
+|---|---|
+| `ᵈ` | Read from the transcript by the daemon |
+| `ᵍʷ` | Cost recorded by the gateway (fetched by the daemon) |
+| `~…ᵉ` | **Estimate**: Claude Code's cost figure after a non-Claude model was used. It has no price for such models and can be several times too high |
+| none | Passed on from Claude Code as is |
+
+### Line 1
 
 | Section | Example | Source | Description |
 |---------|---------|--------|-------------|
-| Model | `Opus 4.6` | `model.display_name` | Active model name, padded to 14 chars for alignment |
-| Context | `200k ctx` | `context_window.context_window_size` | Context window size (auto-formats: `200k`, `1m`) |
-| Agent | `🤖 agent` | `agent.name` | Agent name if present, otherwise `🤖 —` |
-| Cost | `$17.42` | `cost.total_cost_usd` | Session cost in USD |
-| Duration | `98m56s (API: 32m10s)` | `cost.total_duration_ms` / `total_api_duration_ms` | Wall clock and API time |
-| Session ID | `01fe6720-...a7` | `session_id` | Full session UUID |
-| Path | `~/g/F/a/chatplace` | `workspace.current_dir` | Working directory (Powerlevel10k-style truncation) |
-| Git | ` main ✚2` | `git` CLI | Branch name + status (`✚` staged, `✘` modified, `?` untracked) |
+| Model | `Sonnet 5.6` | Claude Code | Active model |
+| Context | `1m ctx` | Claude Code | Context window size |
+| Subagents | `🤖 1/3: ⚡5.1m 300k↓ 56k↑ᵈ` | daemon | Running/total, then their cache read, input and output. Already counted in the figures on line 2. Purple while one runs. Absent with none |
+| Agent | `🤖 name` | Claude Code | Only in `--agent` sessions |
+| Cost | `$18.9052ᵍʷ`, `~$6.1900ᵉ`, `$6.1900` | see markers | Session cost in USD |
+| Session ID | `01fe6720-…` | Claude Code | Full session ID |
+| Path | `/projects/go/app` | Claude Code | Folder name at the project root, else the relative path, shortened when long |
+| Git | ` main ✚2` | `git` | Branch (middle cut out over 32 characters) and status. Absent outside a repository |
 
-### Line 2 — Section by Section
+### Line 2
 
 | Section | Example | Source | Description |
 |---------|---------|--------|-------------|
-| Progress bar | `▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░ 51%` | `context_window.used_percentage` | Context window usage with color-coded bands |
-| Tokens | `818↓ 27.1k↑ᵈ` | daemon / fallback | Fresh input ↓ and output ↑ tokens |
-| Cache read | `⚡ 12.6m (97.1%)ᵈ` | daemon / fallback | Cache read tokens and net efficiency % (accounts for write overhead) |
-| Cache write | `🗂  +1.7k (5m)  0 (1h) / 1.7mᵈ` | daemon / fallback | Last write per tier + total cumulative |
-| Cache event | `📈 GREW (+1.3k)` | daemon / fallback | Latest cache lifecycle event |
-| Cache TTL | `⏱ 4m12s` | daemon | Time until 5-minute cache expires (green/yellow/red) |
-| Web tools | `🔍 0  📥 0` | daemon / fallback | Cumulative web search and fetch counts |
-| Lines | `+431 -273` | `cost.total_lines_added/removed` | Lines added/removed in session |
+| Context used | `▓▓▓▓░░░░ 47%` | Claude Code | Size of the current conversation against the window |
+| Tokens | `1.4m↓ 478.8k↑ᵈ` | daemon | Session totals. `↓` is input not served from cache (uncached plus cache writes), `↑` is output |
+| Cache read | `⚡ 71.5m (98.1%)ᵈ` | daemon | Tokens read from cache, and net efficiency |
+| Cache write | `🗂 +497 (1h) / 1.4mᵈ` | daemon | Last request's write, the lifetime in use, and the total |
+| Cache event | `📈 GREW (+12.6k)ᵈ` | daemon | Latest cache event, see below |
+| Cache misses | `💥 3× 538.4kᵈ` | daemon | Times the cache was lost, and the tokens sent again because of it. For 5 minutes after one, in red with its cause: `💥 244k model switch` (or `idle 100m`, `unknown`). Absent with none. `/compact` is not told apart yet |
+| Countdown | `⏱ 59mᵈ` | daemon | Time until the cache expires, 5m or 1h as the session uses. Green, then yellow below 40% of it, red below 20%, then `EXPIRED`. `⏱ —` for non-Claude models |
+| Web tools | `🔍 2  📥 5` | daemon | Web searches and fetches. Absent with none |
+| Duration | `21h23m (API: 1h03m)` | Claude Code | Wall clock and time spent in API calls |
+| Lines | `+1174 -14` | Claude Code | Lines added and removed |
+| Long prompt | `⚠200k` | Claude Code | The last request was over 200k tokens; some models price that differently |
 
-### Progress Bar Colors
+`⏳ starting...` shows while the daemon starts, `[tokens N/A]` when it cannot be reached.
 
-Color-coded 20% bands based on context window usage:
-- **0-19%**: Cyan — plenty of room
-- **20-39%**: Green — comfortable
-- **40-59%**: Yellow — moderate usage
-- **60-79%**: Orange — getting full
-- **80-100%**: Red — nearly full
-
-### Icons Reference
+### Icons
 
 | Icon | Meaning |
 |------|---------|
-| `↓` | Input tokens (fresh, non-cached) |
-| `↑` | Output tokens |
-| `ᵈ` | Data from daemon (fast, cached) |
-| `ᶠ` | Data from fallback (direct file parse) |
-| `⚡` | Cache read — tokens retrieved from prompt cache |
-| `🗂` | Cache write — tokens written to prompt cache |
-| `🔍` | Web search requests (server tool) |
-| `📥` | Web fetch requests (server tool) |
-| `🤖` | Agent name |
-| `` | Git branch |
-| `✚` | Staged changes |
-| `✘` | Modified (unstaged) changes |
-| `?` | Untracked files |
-| `⏱` | Cache TTL countdown (time until 5m cache expires) |
-| `⚠200k` | Context window exceeds 200k tokens |
-| `⏳` | Daemon starting up |
+| `↓` / `↑` | Input not served from cache / output |
+| `⚡` | Cache read |
+| `🗂` | Cache write |
+| `📈` `🆕` `🔄` | Cache grew / started / invalidated |
+| `💥` | Cache misses |
+| `⏱` | Time left in the cache |
+| `🤖` | Subagents, or the agent name |
+| `🔍` / `📥` | Web search / web fetch |
+| `✚` `✘` `?` | Staged / modified / untracked files |
+| `⚠200k` | Prompt over 200k tokens |
+
+### Context Bar Colors
+
+0-19% cyan, 20-39% green, 40-59% yellow, 60-79% orange, 80-100% red.
 
 ### Cache Events
 
-The daemon detects cache lifecycle events by comparing `cache_read` and `cache_create` values between consecutive API messages:
+| Event | Color | Trigger |
+|-------|-------|---------|
+| `🆕 CACHE START` | Yellow | First cache write |
+| `⚡ CACHE READ` | Green | First cache read |
+| `🔄 INVALIDATION (↓109k)` | Red | Cache read drops by 10k tokens or more |
+| `📈 GREW (+12.5k)` | Cyan | Cache read grows by 1k tokens or more |
 
-| Event | Icon | Color | Trigger |
-|-------|------|-------|---------|
-| Cache start | `🆕 CACHE START` | Yellow | First `cache_create > 0` (new cache created) |
-| Cache read | `⚡ CACHE READ` | Green | First `cache_read > 0` (cache warmed up) |
-| Invalidation | `🔄 INVALIDATION (↓109k)` | Red | `cache_read` drops ≥ 10k tokens (cache expired) |
-| Growth | `📈 GREW (+12.5k)` | Cyan | `cache_read` increases ≥ 1k tokens (context growing) |
+Net efficiency is `(cache_read - cache_create) / (input + cache_read) * 100`. Unlike a hit rate it subtracts the writes, so a session that keeps rebuilding its cache does not show a misleading 99.99%.
 
-These events use the same detection logic as `analyze_transcript.py`. The statusline shows the most recent event; use the analyzer for full history.
+## Cost behind an LLM gateway
 
-### Cache Write Format
+With a LiteLLM gateway the daemon reads the session's own spend from `/spend/logs/v2`, using the key the session already uses; an ordinary virtual key may read its own rows. Nothing to configure.
 
-```
-🗂  +1.7k (5m)  0 (1h) / 1.7mᵈ
-```
+- The status line hands the gateway URL, key and proxy to the daemon over a private socket (`~/.claude/token-tracker.sock`, mode 0600), never over the TCP port. The key is kept in memory only.
+- A key that comes from `apiKeyHelper` is not in the environment, so those sessions keep Claude Code's figure.
+- The daemon is started with `HOME`, `PATH` and the `SSL_CERT_*` variables only.
+- The figure lags by up to half a minute.
+- Claude Code's figure can also be wrong for a Claude model newer than the installed version; the gateway's is not affected.
 
-- **`+1.7k (5m)`** — last message wrote 1.7k tokens to the 5-minute ephemeral cache
-- **`0 (1h)`** — last message wrote 0 tokens to the 1-hour ephemeral cache
-- **`/ 1.7m`** — total cumulative tokens written to cache this session
-
-Cache net efficiency: `(cache_read - cache_create) / (input + cache_read) * 100`
-
-Unlike hit rate (`cache_read / total_input`), net efficiency subtracts the cost of cache writes from the benefit of cache reads. This prevents misleading 99.99% efficiency numbers when sessions have significant cache invalidations and rewrites.
+Organisations that deploy managed settings can instead give Claude Code their own rates with its `modelPricing` setting, which needs no tracker.
 
 ## Customization
 
@@ -382,20 +390,16 @@ Configure your terminal to use the installed Nerd Font.
 2. **File watching**: Daemon uses `fsnotify` to watch transcript files for changes
 3. **Incremental parsing**: Only new lines since last read are parsed
 4. **In-memory cache**: Token counts stored in memory for instant API responses
-5. **Cache invalidation detection**: Monitors cache_read drops to detect checkpoint-based expiration
-   - Claude's prompt cache has a 5-minute TTL
-   - Cache expires in checkpoints (older segments first, newer remain)
-   - Example: cache_read drops from 151k → 12k (139k expired)
-   - Shows 🔄 icon for 60 seconds (configurable) after detection
-6. **Auto-cleanup**: Inactive sessions cleaned up after timeout (default: 5m)
-7. **Idle shutdown**: Daemon gracefully stops after idle timeout (default: 10m)
-8. **Graceful fallback**: If daemon unavailable, statusline falls back to direct file parsing
+5. **Cache misses**: a drop in cache reads of 10k tokens or more; the tokens sent again and the likely cause are kept
+6. **Subagents**: their transcripts under `<session>/subagents/` are added to the totals
+7. **Auto-cleanup**: Inactive sessions cleaned up after timeout (default: 5m)
+8. **Idle shutdown**: Daemon stops after the idle timeout (default: 10m)
+9. **One daemon**: the TCP port (loopback only) is the lock, so several status lines starting it at once are safe
 
 ## Performance
 
-- **Daemon mode**: ~75ms statusline update (daemon queried in-process, no curl spawn)
+- **Status line update**: ~75ms with the daemon queried in-process
 - **API response time**: ~1-2ms (cached data)
-- **Fallback mode**: ~177ms (direct file parsing)
 - **Memory usage**: Minimal (~few MB for typical usage)
 
 ## Troubleshooting
@@ -408,9 +412,6 @@ lsof -i :7777
 
 # Check logs if running manually
 ~/.claude/token-tracker --log-level info
-
-# Remove stale PID file
-rm ~/.claude/token-tracker.pid
 ```
 
 ### Daemon returns stale/frozen data
@@ -456,7 +457,7 @@ The `analyze_transcript.py` script provides detailed analysis of Claude Code tra
 - **Per-message token tracking** - Single-line table format showing usage per message
 - **Cache event detection** - Identifies cache start, reads, invalidations, and growth
 - **Per-model breakdown** - Tracks usage across different models (Sonnet, Haiku, Opus)
-- **Cost calculation** - Accurate pricing with 5-minute cache TTL rates
+- **Cost calculation** - Estimated at 5-minute cache write rates, only for the older models listed in the script
 - **Cache efficiency** - Shows savings from prompt caching
 - **Mixed-model support** - Handles sessions using multiple models
 
@@ -560,7 +561,7 @@ Savings from cache:  $43.53 (79.5%)
 The statusline script integrates seamlessly with Claude Code:
 - Updates on each assistant message + every `refreshInterval` seconds (default: 10s)
 - Auto-starts daemon on first request
-- Graceful fallback ensures tokens always display
+- Shows `[tokens N/A]` when the daemon cannot be reached
 - Daemon auto-stops when Claude sessions end
 
 ## License

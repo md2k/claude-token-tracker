@@ -13,7 +13,7 @@ help:
 # Build the binary
 build:
 	@echo "Building token-tracker for current OS..."
-	go build -o token-tracker main.go
+	go build -o token-tracker .
 	@echo "✓ Built successfully: token-tracker"
 
 # Build and install to ~/.claude if it exists
