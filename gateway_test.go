@@ -143,60 +143,66 @@ func TestGatewayStateLifecycle(t *testing.T) {
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	const base = "https://gw.example.test"
 
-	if got := g.snapshot().State; got != gwNone {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwNone {
 		t.Fatalf("fresh state = %q, want none", got)
 	}
 	g.configure("https://api.anthropic.com", "k1", "")
-	if got := g.snapshot().State; got != gwNone {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwNone {
 		t.Errorf("direct Anthropic state = %q, want none", got)
 	}
 	g.configure(base, "", "")
-	if got := g.snapshot().State; got != gwNone {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwNone {
 		t.Errorf("no key state = %q, want none", got)
 	}
 
 	g.configure(base, "k1", "")
-	if got := g.snapshot().State; got != gwPending {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwPending {
 		t.Fatalf("after configure = %q, want pending", got)
 	}
 	g.configure(base, "k1", "") // the status line repeats this on every refresh
-	if got := g.snapshot().State; got != gwPending {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwPending {
 		t.Errorf("repeat configure = %q, want pending", got)
 	}
 
 	g.finish(base, "k1", "s", 1.5, 3, nil, now)
-	if c := g.snapshot(); c.State != gwOK || c.USD != 1.5 || c.Rows != 3 || c.AsOf != now.Unix() {
+	if c := g.snapshotAt(now.Add(2 * time.Minute)); c.State != gwOK || c.USD != 1.5 || c.Rows != 3 || c.AsOf != now.Unix() {
 		t.Errorf("after success = %+v", c)
 	}
 
 	g.finish(base, "k1", "s", 0, 0, errors.New("request failed"), now.Add(time.Minute))
-	if c := g.snapshot(); c.State != gwOK || c.USD != 1.5 {
+	if c := g.snapshotAt(now.Add(2 * time.Minute)); c.State != gwOK || c.USD != 1.5 {
 		t.Errorf("a passing failure dropped the last good figure: %+v", c)
 	}
 	g.finish(base, "k1", "s", 0, 0, &gatewayError{Status: 403}, now.Add(2*time.Minute))
-	if c := g.snapshot(); c.State != gwOK || c.USD != 1.5 {
+	if c := g.snapshotAt(now.Add(2 * time.Minute)); c.State != gwOK || c.USD != 1.5 {
 		t.Errorf("a refusal after success dropped the last good figure: %+v", c)
 	}
 	if needsRefresh(now.Add(3*time.Minute), time.Time{}, now, g.retryAfter, false) {
 		t.Error("should back off after a refusal")
 	}
 
-	g.configure(base, "k2", "") // new key: the old answer does not apply
-	if got := g.snapshot().State; got != gwPending {
-		t.Errorf("after key change = %q, want pending", got)
+	g.configure(base, "k2", "") // new key, same gateway: the figure stays until it answers
+	if c := g.snapshotAt(now.Add(2 * time.Minute)); c.State != gwOK || c.USD != 1.5 {
+		t.Errorf("after key change = %+v, want the last figure", c)
 	}
 	g.finish(base, "k1", "s", 9, 9, nil, now) // late answer for the old key
-	if got := g.snapshot(); got.State != gwPending {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)); got.USD != 1.5 {
 		t.Errorf("a late answer for the old key was applied: %+v", got)
 	}
 
+	g.configure("https://other.example.test", "k2", "") // another gateway: nothing carries over
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwPending {
+		t.Errorf("after gateway change = %q, want pending", got)
+	}
+	g.configure(base, "k2", "")
+
 	g.finish(base, "k2", "s", 0, 0, &gatewayError{Status: 403}, now)
-	if got := g.snapshot().State; got != gwUnavailable {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwUnavailable {
 		t.Errorf("never succeeded and refused = %q, want unavailable", got)
 	}
 
 	g.configure("", "", "") // back to a direct connection
-	if got := g.snapshot().State; got != gwNone {
+	if got := g.snapshotAt(now.Add(2 * time.Minute)).State; got != gwNone {
 		t.Errorf("after leaving the gateway = %q, want none", got)
 	}
 }
@@ -205,9 +211,9 @@ func TestGatewayClientProxy(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://daemon-env-proxy.example.test:8080")
 	target, _ := http.NewRequest(http.MethodGet, "https://gw.example.test/spend/logs", nil)
 	for proxy, want := range map[string]string{
-		"":                               "",
-		"http://corp-proxy.example.test": "http://corp-proxy.example.test",
-		"not a url":                      "",
+		"":                          "",
+		"http://proxy.example.test": "http://proxy.example.test",
+		"not a url":                 "",
 	} {
 		pf := newGatewayClient(proxy).Transport.(*http.Transport).Proxy
 		got := ""
@@ -239,5 +245,35 @@ func TestFetchGatewaySpendTooManyPages(t *testing.T) {
 	}
 	if n := requests.Load(); n != gwMaxPages {
 		t.Errorf("requests = %d, want %d", n, gwMaxPages)
+	}
+}
+
+func TestGatewayStale(t *testing.T) {
+	var g gatewayState
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	const base = "https://gw.example.test"
+	g.configure(base, "k1", "")
+	g.reportClaudeCost(23.49)
+	g.costAtStart = 23.49
+	g.finish(base, "k1", "s", 19.30, 5, nil, now)
+
+	g.finish(base, "k1", "s", 0, 0, &gatewayError{Status: 401}, now.Add(time.Minute))
+	if c := g.snapshotAt(now.Add(2 * time.Minute)); c.State != gwOK {
+		t.Errorf("one minute of failures: %q, want still ok", c.State)
+	}
+	g.finish(base, "k1", "s", 0, 0, errors.New("request failed"), now.Add(3*time.Minute))
+	c := g.snapshotAt(now.Add(4 * time.Minute))
+	if c.State != gwStale || c.USD != 19.30 || c.ClaudeCostAt != 23.49 {
+		t.Errorf("after three minutes of failures: %+v, want stale 19.30 from 23.49", c)
+	}
+
+	// A working key arrives: asked at once, and the figure is current again.
+	g.configure(base, "k2", "")
+	if !needsRefresh(now.Add(4*time.Minute), g.lastStart, time.Time{}, g.retryAfter, false) {
+		t.Error("a new key should be tried at once")
+	}
+	g.finish(base, "k2", "s", 20.10, 6, nil, now.Add(5*time.Minute))
+	if c := g.snapshotAt(now.Add(time.Hour)); c.State != gwOK || c.USD != 20.10 {
+		t.Errorf("after recovery: %+v", c)
 	}
 }

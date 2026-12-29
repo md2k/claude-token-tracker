@@ -25,10 +25,12 @@ const (
 	gwPending     = "pending"     // gateway in use, no answer yet
 	gwOK          = "ok"          // usd is what the gateway recorded
 	gwUnavailable = "unavailable" // gateway in use, but it cannot report spend to this key
+	gwStale       = "stale"       // usd was right once; lookups have failed since
 
 	gwMinInterval        = 30 * time.Second // between two fetches for one session
 	gwSettle             = 10 * time.Second // spend rows land a few seconds after the reply
 	gwUnavailableBackoff = 10 * time.Minute // after the gateway refused the spend route
+	gwStaleAfter         = 3 * time.Minute  // of failed lookups before a figure counts as old
 	gwFetchTimeout       = 20 * time.Second
 	gwMaxBody            = 64 << 20 // bytes read from one page of spend rows
 	gwPageSize           = 500
@@ -41,6 +43,9 @@ type GatewayCost struct {
 	USD   float64 `json:"usd"`
 	Rows  int     `json:"rows"`
 	AsOf  int64   `json:"as_of"` // unix seconds of the last successful fetch
+	// Claude Code's own figure when that fetch started: what it has added since
+	// is the estimate of the spend that could not be looked up.
+	ClaudeCostAt float64 `json:"claude_cost_at"`
 }
 
 // gatewayError means the gateway answered, but not with a spend listing.
@@ -189,6 +194,16 @@ type gatewayState struct {
 	lastStart  time.Time
 	retryAfter time.Time
 	inFlight   bool
+
+	claudeCost   float64   // Claude Code's figure, as the status line last reported it
+	costAtStart  float64   // the same when the running fetch started
+	failingSince time.Time // first failed lookup since the last good one
+}
+
+func (g *gatewayState) reportClaudeCost(usd float64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.claudeCost = usd
 }
 
 // configure takes the gateway the session talks to, as the status line saw it.
@@ -199,25 +214,40 @@ func (g *gatewayState) configure(base, key, proxy string) {
 	if !isGatewayBase(base) || key == "" {
 		g.base, g.key, g.proxy = "", "", ""
 		g.cost = GatewayCost{}
-		g.lastStart, g.retryAfter = time.Time{}, time.Time{}
+		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
 		return
 	}
 	g.proxy = proxy
-	if g.base != base || g.key != key {
-		// A different gateway or key: what the old one said no longer applies.
+	switch {
+	case g.base != base:
+		// A different gateway: what the old one said no longer applies.
 		g.base, g.key = base, key
 		g.cost = GatewayCost{State: gwPending}
+		g.lastStart, g.retryAfter, g.failingSince = time.Time{}, time.Time{}, time.Time{}
+	case g.key != key:
+		// A new key on the same gateway (temporary keys rotate): ask again at
+		// once, and keep the figure until it answers.
+		g.key = key
 		g.lastStart, g.retryAfter = time.Time{}, time.Time{}
+		if g.cost.State != gwOK {
+			g.cost = GatewayCost{State: gwPending}
+		}
 	}
 }
 
-func (g *gatewayState) snapshot() GatewayCost {
+func (g *gatewayState) snapshot() GatewayCost { return g.snapshotAt(time.Now()) }
+
+func (g *gatewayState) snapshotAt(now time.Time) GatewayCost {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.cost.State == "" {
 		return GatewayCost{State: gwNone}
 	}
-	return g.cost
+	c := g.cost
+	if c.State == gwOK && !g.failingSince.IsZero() && now.Sub(g.failingSince) >= gwStaleAfter {
+		c.State = gwStale
+	}
+	return c
 }
 
 // needsRefresh decides whether to ask the gateway again. Work happens only while
@@ -240,12 +270,16 @@ func needsRefresh(now, lastStart, lastMod, retryAfter time.Time, inFlight bool) 
 // reads the answer from snapshot and is never kept waiting.
 func (g *gatewayState) refreshAsync(sessionID string, from, lastMod, now time.Time, fetch spendFetcher) {
 	g.mu.Lock()
+	if !g.failingSince.IsZero() {
+		lastMod = now // keep trying while lookups fail, even with a still transcript
+	}
 	if g.base == "" || !needsRefresh(now, g.lastStart, lastMod, g.retryAfter, g.inFlight) {
 		g.mu.Unlock()
 		return
 	}
 	g.inFlight = true
 	g.lastStart = now
+	g.costAtStart = g.claudeCost
 	base, key, proxy := g.base, g.key, g.proxy
 	g.mu.Unlock()
 
@@ -263,9 +297,12 @@ func (g *gatewayState) finish(base, key, sessionID string, usd float64, rows int
 		return // the status line pointed the session elsewhere meanwhile
 	}
 	if err == nil {
-		g.cost = GatewayCost{State: gwOK, USD: usd, Rows: rows, AsOf: now.Unix()}
-		g.retryAfter = time.Time{}
+		g.cost = GatewayCost{State: gwOK, USD: usd, Rows: rows, AsOf: now.Unix(), ClaudeCostAt: g.costAtStart}
+		g.retryAfter, g.failingSince = time.Time{}, time.Time{}
 		return
+	}
+	if g.failingSince.IsZero() {
+		g.failingSince = now
 	}
 	var ge *gatewayError
 	if errors.As(err, &ge) && ge.refused() {

@@ -21,7 +21,8 @@ A lightweight Go daemon and status line for Claude Code: live token and cache fi
 |---|---|---|
 | Anthropic API or subscription | yes | Claude Code's figure |
 | LiteLLM gateway, key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` | yes | the gateway's record, `ᵍʷ` |
-| LiteLLM gateway, key from `apiKeyHelper` | yes | Claude Code's figure; `~…ᵉ` with non-Claude models. Gateway cost is not supported yet |
+| LiteLLM gateway, key from `apiKeyHelper` wrapped with `key-tap` | yes | the gateway's record, `ᵍʷ` |
+| LiteLLM gateway, key from a plain `apiKeyHelper` | yes | Claude Code's figure; `~…ᵉ` with non-Claude models |
 | Other gateways | yes | Claude Code's figure; `~…ᵉ` with non-Claude models |
 
 Developed on macOS; other systems are untested. Gateway cost was tested with LiteLLM 1.115.1 and needs its database spend logs.
@@ -261,7 +262,7 @@ Sonnet 5.6     │ 1m ctx   │ 🤖 0/2: ⚡5.1m 299.5k↓ 56.3k↑ᵈ │ $18.
 |---|---|
 | `ᵈ` | Read from the transcript by the daemon |
 | `ᵍʷ` | Cost recorded by the gateway (fetched by the daemon) |
-| `~…ᵉ` | **Estimate**: Claude Code's cost figure after a non-Claude model was used. It has no price for such models and can be several times too high |
+| `~…ᵉ` | **Estimate**. Either the gateway stopped answering (its last record plus what Claude Code has added since), or there is no gateway record and a non-Claude model was used, where Claude Code's figure can be several times too high |
 | none | Passed on from Claude Code as is |
 
 ### Line 1
@@ -327,15 +328,36 @@ Net efficiency is `(cache_read - cache_create) / (input + cache_read) * 100`. Un
 
 ## Cost behind an LLM gateway
 
-With a LiteLLM gateway the daemon reads the session's own spend from `/spend/logs/v2`, using the key the session already uses; an ordinary virtual key may read its own rows. Nothing to configure.
+With a LiteLLM gateway the daemon reads the session's own spend from `/spend/logs/v2`, using the key the session already uses; an ordinary virtual key may read its own rows. A key in `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` needs no configuration.
 
 - The status line hands the gateway URL, key and proxy to the daemon over a private socket (`~/.claude/token-tracker.sock`, mode 0600), never over the TCP port. The key is kept in memory only.
-- A key that comes from `apiKeyHelper` is not in the environment, so those sessions keep Claude Code's figure.
+- If lookups fail for 3 minutes (an expired key, no network), the cost becomes `~…ᵉ`: the last record plus what Claude Code has added since. It returns to `ᵍʷ` at the next successful lookup.
 - The daemon is started with `HOME`, `PATH` and the `SSL_CERT_*` variables only.
 - The figure lags by up to half a minute.
 - Claude Code's figure can also be wrong for a Claude model newer than the installed version; the gateway's is not affected.
 
-Organisations that deploy managed settings can instead give Claude Code their own rates with its `modelPricing` setting, which needs no tracker.
+### Keys from `apiKeyHelper`
+
+Such a key is not in the status line's environment, so the tracker needs a copy of it. Put `key-tap` in front of the helper:
+
+```json
+{ "apiKeyHelper": "~/.claude/token-tracker key-tap -- /path/to/your-helper.sh" }
+```
+
+How it works:
+
+1. Claude Code needs a key and runs the command above, as it would run the helper.
+2. `key-tap` runs your helper and hands its output, error output and exit status back to Claude Code unchanged.
+3. It then sends the daemon a copy of the key over the private socket, filed under that Claude Code instance and its gateway URL. It starts the daemon if needed. If the daemon cannot be reached, Claude Code still has its key.
+4. The status line asks the daemon for the cost, naming its own instance, and the daemon reads the session's spend with that instance's key.
+
+Good to know:
+
+- The helper runs only when Claude Code asks for it. The tracker never runs it, so it causes no extra logins.
+- Several instances with different gateways and helpers stay apart.
+- The daemon stays running while an instance that handed over a key is alive. After a daemon restart the gateway cost returns when Claude Code next runs the helper (`CLAUDE_CODE_API_KEY_HELPER_TTL_MS`, 5 minutes by default).
+
+If you manage Claude Code through managed settings, its `modelPricing` setting is another option: it applies your own rates and needs no tracker.
 
 ## Customization
 

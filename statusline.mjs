@@ -115,16 +115,23 @@ function proxyFor(url) {
 }
 
 // Which gateway and key this instance uses, for the daemon to ask it for the
-// session's spend. Nothing for a direct Anthropic connection, or when the key
-// comes from apiKeyHelper (it is not in the environment then).
+// session's spend. With apiKeyHelper the key is not in the environment: the
+// daemon then has it from key-tap, filed under this Claude Code process.
+// Nothing for a direct Anthropic connection.
 function gatewayHeaders() {
   const base = process.env.ANTHROPIC_BASE_URL || '';
   const key = process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || '';
   try {
     const url = new URL(base);
-    if (!key || url.hostname === 'api.anthropic.com') return {};
+    if (url.hostname === 'api.anthropic.com') return {};
     const proxy = proxyFor(url);
-    return { 'X-Gateway-Base-Url': base, 'X-Gateway-Key': key, ...(proxy && { 'X-Gateway-Proxy': proxy }) };
+    return {
+      'X-Gateway-Base-Url': base,
+      'X-Claude-Cost': String(cost),
+      ...(key && { 'X-Gateway-Key': key }),
+      ...(process.env.CLAUDE_PID && { 'X-Claude-Pid': process.env.CLAUDE_PID }),
+      ...(proxy && { 'X-Gateway-Proxy': proxy })
+    };
   } catch {
     return {};
   }
@@ -169,6 +176,7 @@ let invalidationCount = 0;
 let tokenStatus = 'ok'; // 'ok', 'starting', 'unavailable'
 let cacheEvent = '';
 let gatewayUsd = null;        // what the gateway recorded for this session, when it can say
+let gatewayEstimate = null;   // last recorded figure plus what Claude Code added since
 let nonAnthropicSeen = false; // Claude Code has no price for other providers' models
 let cacheLastReadTimestamp = 0;
 let cacheTTLOffset = 20;
@@ -228,7 +236,13 @@ if (transcriptPath) {
     webFetchCount = tokens.web_fetch_count || 0;
     cacheEvent = tokens.cache_event || '';
     const gatewayCost = tokens.gateway_cost;
-    if (gatewayCost?.state === 'ok' && gatewayCost.rows > 0) gatewayUsd = gatewayCost.usd;
+    if (gatewayCost?.rows > 0) {
+      if (gatewayCost.state === 'ok') gatewayUsd = gatewayCost.usd;
+      // Lookups have failed for a while: estimate rather than show an old figure as current
+      if (gatewayCost.state === 'stale') {
+        gatewayEstimate = gatewayCost.usd + Math.max(0, cost - (gatewayCost.claude_cost_at ?? cost));
+      }
+    }
     nonAnthropicSeen = tokens.non_anthropic_seen || false;
     invalidationCount = tokens.invalidation_count || 0;
     cacheLastReadTimestamp = tokens.cache_last_read_timestamp || 0;
@@ -390,11 +404,14 @@ if (subagentsTotal > 0) {
 // Agent name, only in --agent sessions; subagents have their own block on line 2
 if (agentName) line1Parts.push(`${esc('38;5;141')}🤖 ${agentName}${reset}`);
 
-// Cost: the gateway's own record when it can say. Otherwise Claude Code's figure,
+// Cost: the gateway's own record when it can say. If it stopped answering, that
+// record plus Claude Code's growth since. Otherwise Claude Code's figure,
 // marked "~…ᵉ" once a non-Claude model was used, since it can be several times off.
 line1Parts.push(gatewayUsd !== null
   ? `${esc('38;5;226')}$${gatewayUsd.toFixed(4)}ᵍʷ${reset}`
-  : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
+  : gatewayEstimate !== null
+    ? `${esc('38;5;226')}~$${gatewayEstimate.toFixed(4)}ᵉ${reset}`
+    : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
 
 // Session ID — always present, full length
 line1Parts.push(sessionId

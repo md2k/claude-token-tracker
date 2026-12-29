@@ -49,5 +49,6 @@ func socketHandler() http.Handler {
 	mux.HandleFunc("/tokens", func(w http.ResponseWriter, r *http.Request) {
 		serveTokens(w, r, true)
 	})
+	mux.HandleFunc("/key", keyHandler)
 	return mux
 }

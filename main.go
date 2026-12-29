@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,7 @@ type Daemon struct {
 	cleanupCh   chan struct{}
 	lastRequest time.Time
 	requestMu   sync.RWMutex
+	keys        keyring // gateway keys handed over by key-tap
 }
 
 var (
@@ -101,6 +103,10 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "key-tap" {
+		os.Exit(defaultKeyTap().run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	// Parse command-line flags
 	config := parseFlags()
 
@@ -322,7 +328,18 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 	// The status line says which gateway the session talks to; it is per request
 	// because one daemon serves sessions that use different gateways and keys.
 	if private {
-		tracker.gw.configure(r.Header.Get("X-Gateway-Base-Url"), r.Header.Get("X-Gateway-Key"), r.Header.Get("X-Gateway-Proxy"))
+		base, key, proxy := r.Header.Get("X-Gateway-Base-Url"), r.Header.Get("X-Gateway-Key"), r.Header.Get("X-Gateway-Proxy")
+		if key == "" { // apiKeyHelper: key-tap handed it over for this instance
+			if pid, err := strconv.Atoi(r.Header.Get("X-Claude-Pid")); err == nil {
+				if m, ok := daemon.keys.get(pid, base); ok {
+					key, proxy = m.Key, m.Proxy
+				}
+			}
+		}
+		tracker.gw.configure(base, key, proxy)
+		if usd, err := strconv.ParseFloat(r.Header.Get("X-Claude-Cost"), 64); err == nil {
+			tracker.gw.reportClaudeCost(usd)
+		}
 
 		tracker.mu.RLock()
 		firstTimestamp := tracker.firstTimestamp
@@ -889,7 +906,8 @@ func (d *Daemon) idleShutdownLoop() {
 			lastReq := d.lastRequest
 			d.requestMu.RUnlock()
 
-			if time.Since(lastReq) > d.config.IdleTimeout {
+			// Keys cannot be asked for again, so stay while an instance that handed one over runs.
+			if time.Since(lastReq) > d.config.IdleTimeout && d.keys.prune(processAlive) == 0 {
 				logger.Printf("No requests for %v, shutting down gracefully", d.config.IdleTimeout)
 
 				// Stop all trackers

@@ -249,7 +249,7 @@ func TestTwoGatewaysAtOnce(t *testing.T) {
 		return f
 	}
 	home := start("sess-home", "sk-secret-home", 0.5)
-	corp := start("sess-corp", "sk-secret-corp", 2.25)
+	second := start("sess-second", "sk-secret-second", 2.25)
 
 	line := assistantLine("msg_1", deepseekRouterID, time.Now().UTC().Format(time.RFC3339), 1, 1, 1)
 	sessions := []struct {
@@ -258,7 +258,7 @@ func TestTwoGatewaysAtOnce(t *testing.T) {
 		want    float64
 	}{
 		{writeTranscript(t, "sess-home", line), map[string]string{"X-Gateway-Base-Url": home.srv.URL, "X-Gateway-Key": "sk-secret-home"}, 0.5},
-		{writeTranscript(t, "sess-corp", line), map[string]string{"X-Gateway-Base-Url": corp.srv.URL, "X-Gateway-Key": "sk-secret-corp"}, 2.25},
+		{writeTranscript(t, "sess-second", line), map[string]string{"X-Gateway-Base-Url": second.srv.URL, "X-Gateway-Key": "sk-secret-second"}, 2.25},
 	}
 
 	// Alternate between the two, as two status lines refreshing side by side do.
@@ -283,7 +283,7 @@ func TestTwoGatewaysAtOnce(t *testing.T) {
 			t.Errorf("session %d: usd = %v, want %v", i, got[i], s.want)
 		}
 	}
-	if home.wrong.Load() != 0 || corp.wrong.Load() != 0 {
-		t.Errorf("a gateway received another gateway's key: home=%d corp=%d", home.wrong.Load(), corp.wrong.Load())
+	if home.wrong.Load() != 0 || second.wrong.Load() != 0 {
+		t.Errorf("a gateway received another gateway's key: home=%d second=%d", home.wrong.Load(), second.wrong.Load())
 	}
 }
