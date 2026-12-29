@@ -66,9 +66,10 @@ make build
 
 # Install daemon and statusline script to ~/.claude directory
 mkdir -p ~/.claude
-cp token-tracker ~/.claude/
-cp statusline.mjs ~/.claude/
-chmod +x ~/.claude/statusline.mjs ~/.claude/token-tracker
+# copy, then rename: writing over a binary that is running breaks it on macOS
+for f in token-tracker:token-tracker statusline.mjs:statusline.mjs key-tap.sh:token-tracker-key-tap.sh; do
+  cp "${f%:*}" ~/.claude/"${f#*:}".new && mv -f ~/.claude/"${f#*:}".new ~/.claude/"${f#*:}"
+done
 ```
 
 ### Makefile Targets
@@ -353,17 +354,17 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 
 ### Keys from `apiKeyHelper`
 
-Such a key is not in the status line's environment, so the tracker needs a copy of it. Put `key-tap` in front of the helper:
+Such a key is not in the status line's environment, so the tracker needs a copy of it. Put the `key-tap` script in front of the helper:
 
 ```json
-{ "apiKeyHelper": "~/.claude/token-tracker key-tap -- /path/to/your-helper.sh" }
+{ "apiKeyHelper": "~/.claude/token-tracker-key-tap.sh /path/to/your-helper.sh" }
 ```
 
 How it works:
 
 1. Claude Code needs a key and runs the command above, as it would run the helper.
-2. `key-tap` runs your helper and hands its output, error output and exit status back to Claude Code unchanged.
-3. It then sends the daemon a copy of the key over the private socket, filed under that Claude Code instance and its gateway URL. It starts the daemon if needed. If the daemon cannot be reached, Claude Code still has its key.
+2. The script runs your helper and prints the key for Claude Code, with the helper's error output and exit status. The tracker is not involved in this step, so a missing or broken tracker cannot cost you the key.
+3. It then gives `token-tracker` a copy, which goes to the daemon over the private socket, filed under that Claude Code instance and its gateway URL. It starts the daemon if needed.
 4. The status line asks the daemon for the cost, naming its own instance, and the daemon reads the session's spend with that instance's key.
 
 Good to know:
