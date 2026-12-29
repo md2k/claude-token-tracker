@@ -20,10 +20,10 @@ build:
 install: build
 	@if [ -d "$$HOME/.claude" ]; then \
 		echo "Installing to ~/.claude..."; \
-		cp token-tracker "$$HOME/.claude/"; \
-		cp statusline.mjs "$$HOME/.claude/"; \
-		chmod +x "$$HOME/.claude/statusline.mjs"; \
-		chmod +x "$$HOME/.claude/token-tracker"; \
+		for f in token-tracker:token-tracker statusline.mjs:statusline.mjs key-tap.sh:token-tracker-key-tap.sh; do \
+			dst="$$HOME/.claude/$${f#*:}"; \
+			cp "$${f%:*}" "$$dst.new" && chmod +x "$$dst.new" && mv -f "$$dst.new" "$$dst" || exit 1; \
+		done; \
 		echo "✓ Installed to ~/.claude/"; \
 		echo ""; \
 		echo "Next steps:"; \
