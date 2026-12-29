@@ -149,6 +149,11 @@ func proxyFromEnv(base string) string {
 // ancestor that is not a shell, since the helper command goes through one.
 func instancePID() int {
 	pid := os.Getppid()
+	// key-tap.sh says who called it; the walk below then starts from there, in
+	// case the helper command went through a shell of its own.
+	if n, err := strconv.Atoi(os.Getenv("TOKEN_TRACKER_CLAUDE_PID")); err == nil && n > 1 {
+		pid = n
+	}
 	for i := 0; i < 4; i++ {
 		out, err := exec.Command("ps", "-o", "ppid=,comm=", "-p", strconv.Itoa(pid)).Output()
 		if err != nil {

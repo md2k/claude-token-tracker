@@ -177,3 +177,10 @@ func TestTokensUsesHandedOverKey(t *testing.T) {
 		}
 	}
 }
+
+func TestInstancePIDFromScript(t *testing.T) {
+	t.Setenv("TOKEN_TRACKER_CLAUDE_PID", strconv.Itoa(os.Getpid()))
+	if got := instancePID(); got != os.Getpid() {
+		t.Errorf("instancePID = %d, want the pid the script reported (%d)", got, os.Getpid())
+	}
+}
