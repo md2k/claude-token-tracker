@@ -82,7 +82,7 @@ make clean    # Remove built binary
 
 ### Configure Claude Code Settings
 
-Edit `~/.claude/settings.json` and add:
+Add the `statusLine` key to `~/.claude/settings.json`. If you already have the file, put the key **inside** the existing top-level braces, next to your other settings:
 
 ```json
 {
@@ -94,10 +94,25 @@ Edit `~/.claude/settings.json` and add:
 }
 ```
 
-Or use the example file:
+Only if the file does not exist yet can you copy the example instead:
+
 ```bash
-cat settings.example.json >> ~/.claude/settings.json
+cp -n settings.example.json ~/.claude/settings.json
 ```
+
+Do not append it to an existing file: that makes the JSON invalid.
+
+With a gateway key from `apiKeyHelper`, see [Keys from `apiKeyHelper`](#keys-from-apikeyhelper) for one more line.
+
+### Updating
+
+```bash
+git pull
+make install
+curl http://localhost:7777/shutdown   # stop the old daemon; the status line starts the new one
+```
+
+The daemon keeps running the old version until it is stopped. It may answer `connection refused`, which only means it was not running. After a restart, a key that came from `apiKeyHelper` is handed over again the next time Claude Code runs the helper.
 
 ## Usage
 
