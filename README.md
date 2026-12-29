@@ -2,7 +2,7 @@
 
 A lightweight Go daemon and status line for Claude Code: live token and cache figures, what lost cache cost you, subagent usage, and the real session cost behind a LiteLLM gateway.
 
-<img width="1386" height="39" alt="Claude Token Counter statusline" src="docs/statusline.png" />
+<img width="1386" height="39" alt="Claude Token Counter statusline" src="docs/statusline-v2.png" />
 
 ## Features
 
