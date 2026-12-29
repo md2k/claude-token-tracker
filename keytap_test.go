@@ -143,7 +143,7 @@ func TestTokensUsesHandedOverKey(t *testing.T) {
 			http.Error(w, "no", http.StatusUnauthorized)
 			return
 		}
-		io.WriteString(w, `{"data":[{"session_id":"sess-h","spend":1.5}],"total_pages":1}`)
+		io.WriteString(w, `{"data":[{"session_id":"sess-h","startTime":"`+time.Now().UTC().Format(time.RFC3339)+`","spend":1.5}],"total_pages":1}`)
 	}))
 	defer gw.Close()
 	path := writeTranscript(t, "sess-h",

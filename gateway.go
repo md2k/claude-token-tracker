@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,8 +30,8 @@ const (
 	gwSettle             = 10 * time.Second // spend rows land a few seconds after the reply
 	gwUnavailableBackoff = 10 * time.Minute // after the gateway refused the spend route
 	gwStaleAfter         = 3 * time.Minute  // of failed lookups before a figure counts as old
-	gwFetchTimeout       = 20 * time.Second
-	gwMaxBody            = 64 << 20 // bytes read from one page of spend rows
+	gwFetchTimeout       = 30 * time.Second // for one page
+	gwMaxBody            = 64 << 20         // bytes read from one page of spend rows
 	gwPageSize           = 500
 	gwMaxPages           = 40
 )
@@ -84,54 +83,19 @@ func sessionIDFromPath(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
 }
 
+var errTooManyRows = errors.New("too many spend rows in one query")
+
 type spendRow struct {
 	SessionID string  `json:"session_id"`
+	RequestID string  `json:"request_id"`
+	StartTime string  `json:"startTime"`
 	Spend     float64 `json:"spend"`
+	started   time.Time
 }
 
 type spendPage struct {
 	Data       *[]spendRow `json:"data"`
 	TotalPages int         `json:"total_pages"`
-}
-
-// fetchGatewaySpend sums what the gateway recorded for one session. LiteLLM lets
-// any virtual key read its own rows from /spend/logs/v2, filtered by the session
-// id it took from Claude Code's x-claude-code-session-id header.
-func fetchGatewaySpend(client *http.Client, base, key, sessionID string, from, to time.Time) (float64, int, error) {
-	u, err := url.Parse(base)
-	if err != nil {
-		return 0, 0, err
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/spend/logs/v2"
-	const layout = "2006-01-02 15:04:05"
-	q := url.Values{}
-	q.Set("session_id", sessionID)
-	q.Set("start_date", from.UTC().Add(-time.Hour).Format(layout)) // allow for clock differences
-	q.Set("end_date", to.UTC().AddDate(0, 0, 1).Format(layout))
-	q.Set("page_size", strconv.Itoa(gwPageSize))
-
-	var usd float64
-	var rows int
-	for page := 1; ; page++ {
-		q.Set("page", strconv.Itoa(page))
-		u.RawQuery = q.Encode()
-		listing, err := fetchSpendPage(client, u.String(), key)
-		if err != nil {
-			return 0, 0, err
-		}
-		for _, row := range *listing.Data {
-			if row.SessionID == sessionID { // the gateway's filter matches substrings
-				usd += row.Spend
-				rows++
-			}
-		}
-		if page >= listing.TotalPages {
-			return usd, rows, nil
-		}
-		if page >= gwMaxPages {
-			return 0, 0, errors.New("too many spend rows for one session") // a partial sum would mislead
-		}
-	}
 }
 
 func fetchSpendPage(client *http.Client, address, key string) (spendPage, error) {
@@ -172,7 +136,6 @@ func newGatewayClient(proxy string) *http.Client {
 	if u, err := url.Parse(proxy); err == nil && u.Host != "" {
 		transport.Proxy = http.ProxyURL(u)
 	}
-	transport.DisableKeepAlives = true // one request every 30s at most, per session
 	return &http.Client{
 		Transport: transport,
 		Timeout:   gwFetchTimeout,

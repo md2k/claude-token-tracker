@@ -83,7 +83,7 @@ func TestListenSocket(t *testing.T) {
 func TestKeyOnlyOverTheSocket(t *testing.T) {
 	setupTestDaemon(t)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"data":[{"session_id":"sess-s","spend":0.5}],"total_pages":1}`)
+		io.WriteString(w, `{"data":[{"session_id":"sess-s","startTime":"`+time.Now().UTC().Format(time.RFC3339)+`","spend":0.5}],"total_pages":1}`)
 	}))
 	defer gw.Close()
 	path := writeTranscript(t, "sess-s",

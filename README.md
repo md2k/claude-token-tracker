@@ -350,6 +350,7 @@ With a LiteLLM gateway the daemon reads the session's own spend from `/spend/log
 - If lookups fail for 3 minutes (an expired key, no network), the cost becomes `~…ᵉ`: the last record plus what Claude Code has added since. It returns to `ᵍʷ` at the next successful lookup.
 - The daemon is started with `HOME`, `PATH` and the `SSL_CERT_*` variables only.
 - The figure lags by up to half a minute.
+- Long sessions stay cheap to look up. The daemon saves the total up to a checkpoint in `~/.claude/token-tracker-spend/` (no key is stored) and asks only for rows that started after it, reading the last 15 minutes again because rows arrive late. The first count of an old session goes day by day and carries on where it stopped. Files unused for 90 days are removed; deleting the folder just makes the next count start over.
 - Claude Code's figure can also be wrong for a Claude model newer than the installed version; the gateway's is not affected.
 
 ### Keys from `apiKeyHelper`

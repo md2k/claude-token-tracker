@@ -156,6 +156,8 @@ func main() {
 		go http.Serve(listener, socketHandler())
 	}
 
+	go spendStore{dir: spendDir(config.PIDFile)}.prune(time.Now())
+
 	// Setup HTTP server
 	http.HandleFunc("/health", healthHandler)
 	http.HandleFunc("/tokens", tokensHandler)
@@ -345,13 +347,14 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		firstTimestamp := tracker.firstTimestamp
 		lastMod := tracker.lastModTime
 		tracker.mu.RUnlock()
-		if firstTimestamp.IsZero() {
-			firstTimestamp = time.Now().AddDate(0, 0, -1)
-		}
 		if mod := tracker.subagentsLastMod(); mod.After(lastMod) {
 			lastMod = mod // a working subagent spends while the main transcript is still
 		}
-		tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpend)
+		// Without a first timestamp nothing was spent yet, and a saved total
+		// counted from a guessed start would stay wrong.
+		if !firstTimestamp.IsZero() {
+			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpend)
+		}
 	}
 	gatewayCost := tracker.gw.snapshot()
 
@@ -428,7 +431,10 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 }
 
 func gatewaySpend(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
-	return fetchGatewaySpend(newGatewayClient(proxy), base, key, sessionID, from, to)
+	client := newGatewayClient(proxy)
+	defer client.CloseIdleConnections()
+	store := spendStore{dir: spendDir(daemon.config.PIDFile)}
+	return fetchGatewaySpend(client, store, base, key, sessionID, from, to)
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
