@@ -83,7 +83,7 @@ func TestListenSocket(t *testing.T) {
 func TestKeyOnlyOverTheSocket(t *testing.T) {
 	setupTestDaemon(t)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"data":[{"session_id":"sess-s","spend":0.5}],"total_pages":1}`)
+		io.WriteString(w, `{"data":[{"session_id":"sess-s","startTime":"`+time.Now().UTC().Format(time.RFC3339)+`","spend":0.5}],"total_pages":1}`)
 	}))
 	defer gw.Close()
 	path := writeTranscript(t, "sess-s",
@@ -163,9 +163,25 @@ func TestSimultaneousStarts(t *testing.T) {
 			}
 			procs = append(procs, c)
 		}
-		time.Sleep(700 * time.Millisecond)
-
-		conn, err := net.DialTimeout("unix", socketPath(pid), time.Second)
+		// Every loser exits; only then is it settled who serves the socket. A fixed
+		// wait was too short for the first start of a freshly built binary.
+		exited := make(chan struct{}, len(procs))
+		for _, c := range procs {
+			go func() { c.Wait(); exited <- struct{}{} }()
+		}
+		for i := 0; i < len(procs)-1; i++ {
+			select {
+			case <-exited:
+			case <-time.After(30 * time.Second):
+				t.Fatal("more than one daemon stayed running")
+			}
+		}
+		var conn net.Conn
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if conn, err = net.DialTimeout("unix", socketPath(pid), time.Second); err == nil || time.Now().After(deadline) {
+				break
+			}
+		}
 		if err != nil {
 			t.Errorf("round %d: socket not served: %v", round, err)
 		} else {
@@ -173,7 +189,7 @@ func TestSimultaneousStarts(t *testing.T) {
 		}
 		for _, c := range procs {
 			c.Process.Kill()
-			c.Wait()
 		}
+		<-exited
 	}
 }

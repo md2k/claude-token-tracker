@@ -41,9 +41,9 @@ func TestFetchGatewaySpend(t *testing.T) {
 	var gotAuth, gotPath, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth, gotPath, gotQuery = r.Header.Get("Authorization"), r.URL.Path, r.URL.RawQuery
-		page := `[{"session_id":"mine","spend":0.5,"model":"a","metadata":{"big":{"x":[1,2,3]}}},{"session_id":"other","spend":9}]`
+		page := `[{"session_id":"mine","startTime":"2026-12-29T09:40:00Z","spend":0.5,"model":"a","metadata":{"big":{"x":[1,2,3]}}},{"session_id":"other","spend":9}]`
 		if r.URL.Query().Get("page") == "2" {
-			page = `[{"session_id":"mine","spend":0.25},{"session_id":"mine-not","spend":3}]`
+			page = `[{"session_id":"mine","startTime":"2026-12-29T09:41:00.123+00:00","spend":0.25},{"session_id":"mine-not","spend":3}]`
 		}
 		fmt.Fprintf(w, `{"data":%s,"total_pages":2}`, page)
 	}))
@@ -51,7 +51,7 @@ func TestFetchGatewaySpend(t *testing.T) {
 
 	from := time.Date(2026, 12, 29, 9, 31, 0, 0, time.UTC)
 	to := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), srv.URL+"/", "sk-test", "mine", from, to)
+	usd, rows, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL+"/", "sk-test", "mine", from, to, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestFetchGatewaySpendRefusals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(tt.handler)
 			defer srv.Close()
-			_, _, err := fetchGatewaySpend(newGatewayClient(""), srv.URL, "sk-test", "s", time.Now(), time.Now())
+			_, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now(), nil)
 			var ge *gatewayError
 			if !errors.As(err, &ge) {
 				t.Fatalf("err = %v, want *gatewayError", err)
@@ -236,10 +236,10 @@ func TestFetchGatewaySpendTooManyPages(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		w.Write([]byte(`{"data":[{"session_id":"s","spend":1}],"total_pages":100000}`))
+		fmt.Fprintf(w, `{"data":[{"session_id":"s","startTime":%q,"spend":1}],"total_pages":100000}`, time.Now().UTC().Format(time.RFC3339))
 	}))
 	defer srv.Close()
-	usd, _, err := fetchGatewaySpend(newGatewayClient(""), srv.URL, "sk-test", "s", time.Now(), time.Now())
+	usd, _, err := fetchGatewaySpend(newGatewayClient(""), spendStore{}, srv.URL, "sk-test", "s", time.Now(), time.Now(), nil)
 	if err == nil || usd != 0 {
 		t.Fatalf("usd = %v err = %v, want an error rather than a partial sum", usd, err)
 	}

@@ -48,6 +48,9 @@ const PATH_MAX_LENGTH = 40;
 const PATH_SHORTEN_STRATEGY = true;
 const BRANCH_MAX_LENGTH = 32;    // longer branch names keep their start and end
 
+// Settings for every session: { "cost": "gateway", "prices": true }
+const CONFIG_PATH = join(homedir(), '.claude', 'token-tracker.json');
+
 // Cache TTL Countdown Configuration
 const CACHE_TTL_COUNTDOWN = true;  // set to false to hide the countdown
 
@@ -118,6 +121,44 @@ function proxyFor(url) {
 // session's spend. With apiKeyHelper the key is not in the environment: the
 // daemon then has it from key-tap, filed under this Claude Code process.
 // Nothing for a direct Anthropic connection.
+// The same settings as arguments of the statusLine command: --cost gateway --prices
+function commandSettings(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const [name, inline] = argv[i].split(/=(.*)/s);
+    if (name === '--cost') out.cost = inline ?? argv[++i] ?? '';
+    else if (name === '--prices') {
+      out.prices = inline ?? (/^(true|false|on|off|1|0)$/i.test(argv[i + 1] ?? '') ? argv[++i] : 'true');
+    }
+  }
+  return out;
+}
+
+// What this session, or else the command's arguments, or else the file, says the
+// tracker may ask the gateway for.
+// Undefined when none of them says anything: the daemon then decides, and it reads
+// nothing unless it was started with flags. A file that is not valid JSON, or a
+// word that is not understood, counts as "no".
+function gatewaySettings() {
+  let file = {};
+  if (existsSync(CONFIG_PATH)) {
+    try {
+      file = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8')) ?? {};
+    } catch {
+      file = { cost: 'estimate', prices: false };
+    }
+  }
+  const choose = (yes, ...values) => {
+    const value = values.find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    return value === undefined ? undefined : yes.includes(String(value).trim().toLowerCase());
+  };
+  const args = commandSettings(process.argv.slice(2));
+  return {
+    spend: choose(['gateway'], process.env.TOKEN_TRACKER_COST, args.cost, file.cost),
+    prices: choose(['true', '1', 'on'], process.env.TOKEN_TRACKER_PRICES, args.prices, file.prices)
+  };
+}
+
 function gatewayHeaders() {
   const base = process.env.ANTHROPIC_BASE_URL || '';
   const key = process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || '';
@@ -125,9 +166,12 @@ function gatewayHeaders() {
     const url = new URL(base);
     if (url.hostname === 'api.anthropic.com') return {};
     const proxy = proxyFor(url);
+    const may = gatewaySettings();
     return {
       'X-Gateway-Base-Url': base,
       'X-Claude-Cost': String(cost),
+      ...(may.spend !== undefined && { 'X-Cost-Mode': may.spend ? 'gateway' : 'estimate' }),
+      ...(may.prices !== undefined && { 'X-Price-List': may.prices ? 'on' : 'off' }),
       ...(key && { 'X-Gateway-Key': key }),
       ...(process.env.CLAUDE_PID && { 'X-Claude-Pid': process.env.CLAUDE_PID }),
       ...(proxy && { 'X-Gateway-Proxy': proxy })
@@ -177,6 +221,8 @@ let tokenStatus = 'ok'; // 'ok', 'starting', 'unavailable'
 let cacheEvent = '';
 let gatewayUsd = null;        // what the gateway recorded for this session, when it can say
 let gatewayEstimate = null;   // last recorded figure plus what Claude Code added since
+let pricedEstimate = null;    // the transcript priced at the gateway's rates
+let gatewayCounting = false;  // a first count or a catch-up is still running
 let nonAnthropicSeen = false; // Claude Code has no price for other providers' models
 let cacheLastReadTimestamp = 0;
 let cacheTTLOffset = 20;
@@ -236,14 +282,21 @@ if (transcriptPath) {
     webFetchCount = tokens.web_fetch_count || 0;
     cacheEvent = tokens.cache_event || '';
     const gatewayCost = tokens.gateway_cost;
+    gatewayCounting = gatewayCost?.counting || false;
     if (gatewayCost?.rows > 0) {
-      if (gatewayCost.state === 'ok') gatewayUsd = gatewayCost.usd;
+      // estimated_usd covers replies older than anything the gateway still has
+      const total = gatewayCost.usd + (gatewayCost.estimated_usd || 0);
+      if (gatewayCost.state === 'ok') {
+        if (gatewayCost.incomplete) gatewayEstimate = total;
+        else gatewayUsd = total;
+      }
       // Lookups have failed for a while: estimate rather than show an old figure as current
       if (gatewayCost.state === 'stale') {
-        gatewayEstimate = gatewayCost.usd + Math.max(0, cost - (gatewayCost.claude_cost_at ?? cost));
+        gatewayEstimate = total + Math.max(0, cost - (gatewayCost.claude_cost_at ?? cost));
       }
     }
     nonAnthropicSeen = tokens.non_anthropic_seen || false;
+    if (tokens.estimate?.state === 'ok') pricedEstimate = tokens.estimate.usd;
     invalidationCount = tokens.invalidation_count || 0;
     cacheLastReadTimestamp = tokens.cache_last_read_timestamp || 0;
     cacheTTLOffset = tokens.cache_ttl_offset_seconds || 20;
@@ -405,13 +458,15 @@ if (subagentsTotal > 0) {
 if (agentName) line1Parts.push(`${esc('38;5;141')}🤖 ${agentName}${reset}`);
 
 // Cost: the gateway's own record when it can say. If it stopped answering, that
-// record plus Claude Code's growth since. Otherwise Claude Code's figure,
+// record plus Claude Code's growth since. With non-Claude models and no record,
+// the transcript priced at the gateway's rates. Otherwise Claude Code's figure,
 // marked "~…ᵉ" once a non-Claude model was used, since it can be several times off.
-line1Parts.push(gatewayUsd !== null
+const counting = gatewayCounting ? ' ⏳' : '';
+line1Parts.push((gatewayUsd !== null
   ? `${esc('38;5;226')}$${gatewayUsd.toFixed(4)}ᵍʷ${reset}`
-  : gatewayEstimate !== null
-    ? `${esc('38;5;226')}~$${gatewayEstimate.toFixed(4)}ᵉ${reset}`
-    : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`);
+  : gatewayEstimate !== null || (nonAnthropicSeen && pricedEstimate !== null)
+    ? `${esc('38;5;226')}~$${(gatewayEstimate ?? pricedEstimate).toFixed(4)}ᵉ${reset}`
+    : `${esc('38;5;226')}${nonAnthropicSeen ? `~$${cost.toFixed(4)}ᵉ` : `$${cost.toFixed(4)}`}${reset}`) + counting);
 
 // Session ID — always present, full length
 line1Parts.push(sessionId

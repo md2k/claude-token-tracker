@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,6 +63,8 @@ type SessionTracker struct {
 	modelsSeen             map[string]bool // real model names used in this session
 	nonAnthropicSeen       bool            // some message was served by a non-Claude model
 	gw                     gatewayState    // what the session's gateway recorded as spend
+	records                []usageRecord   // per reply, for pricing the session here
+	active                 spans           // when the main and subagent transcripts show work
 	readOffset             int64           // end of the last complete line read from the transcript
 	cacheTTL               int             // seconds, from the latest cache write in the main transcript
 	subMu                  sync.Mutex      // serializes subagent scans, guards subFiles
@@ -84,6 +87,8 @@ type Config struct {
 	PIDFile                   string
 	NeverTimeout              bool
 	NeverIdleStop             bool
+	Spend                     bool // --cost gateway: read spend records for sessions that say nothing
+	Prices                    bool // --prices: the same for the gateway's price list
 }
 
 // Daemon manages all session trackers
@@ -156,6 +161,8 @@ func main() {
 		go http.Serve(listener, socketHandler())
 	}
 
+	go spendStore{dir: spendDir(config.PIDFile)}.prune(time.Now())
+
 	// Setup HTTP server
 	http.HandleFunc("/health", healthHandler)
 	http.HandleFunc("/tokens", tokensHandler)
@@ -181,7 +188,23 @@ func parseFlags() Config {
 	logLevel := flag.String("log-level", "info", "Log level (info, silent)")
 	pidFile := flag.String("pid-file", "", "PID file path (default: ~/.claude/token-tracker.pid)")
 
+	// Reading from the gateway is opt-in: by the session, the config file the
+	// status line reads, or these flags.
+	cost := flag.String("cost", "estimate", "for sessions that say nothing: estimate, or gateway to read their spend records")
+	prices := flag.Bool("prices", false, "for sessions that say nothing: read the gateway's price list")
+
 	flag.Parse()
+
+	// A mistyped switch must not pass unnoticed. "--prices false" would leave
+	// "false" over and switch the list on.
+	if *cost != "gateway" && *cost != "estimate" {
+		fmt.Fprintf(os.Stderr, "Invalid --cost %q: use gateway or estimate\n", *cost)
+		os.Exit(2)
+	}
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Unexpected argument %q (write --prices or --prices=false)\n", flag.Arg(0))
+		os.Exit(2)
+	}
 
 	// Parse session timeout
 	var timeout time.Duration
@@ -245,6 +268,8 @@ func parseFlags() Config {
 		PIDFile:                   pidPath,
 		NeverTimeout:              neverTimeout,
 		NeverIdleStop:             neverIdleStop,
+		Spend:                     *cost == "gateway",
+		Prices:                    *prices,
 	}
 }
 
@@ -337,6 +362,22 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 			}
 		}
 		tracker.gw.configure(base, key, proxy)
+		// What the session says wins; the daemon's flags cover those that say nothing.
+		spend, prices := daemon.config.Spend, daemon.config.Prices
+		switch r.Header.Get("X-Cost-Mode") {
+		case "gateway":
+			spend = true
+		case "estimate":
+			spend = false
+		}
+		switch r.Header.Get("X-Price-List") {
+		case "on":
+			prices = true
+		case "off":
+			prices = false
+		}
+		tracker.gw.setOff(!spend)
+		tracker.gw.setNoPrices(!prices)
 		if usd, err := strconv.ParseFloat(r.Header.Get("X-Claude-Cost"), 64); err == nil {
 			tracker.gw.reportClaudeCost(usd)
 		}
@@ -344,16 +385,50 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		tracker.mu.RLock()
 		firstTimestamp := tracker.firstTimestamp
 		lastMod := tracker.lastModTime
+		active := slices.Clone(tracker.active)
 		tracker.mu.RUnlock()
-		if firstTimestamp.IsZero() {
-			firstTimestamp = time.Now().AddDate(0, 0, -1)
-		}
 		if mod := tracker.subagentsLastMod(); mod.After(lastMod) {
 			lastMod = mod // a working subagent spends while the main transcript is still
 		}
-		tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpend)
+		// Without a first timestamp nothing was spent yet, and a saved total
+		// counted from a guessed start would stay wrong.
+		if !firstTimestamp.IsZero() {
+			tracker.gw.refreshAsync(sessionIDFromPath(path), firstTimestamp, lastMod, time.Now(), gatewaySpendFor(path, active, &tracker.gw))
+		}
 	}
 	gatewayCost := tracker.gw.snapshot()
+
+	// Pricing is needed for the part of a session the gateway does not have, and,
+	// without any gateway figure, for a session with non-Claude models: Claude
+	// Code has no price for those.
+	haveFigure := gatewayCost.State == gwOK || gatewayCost.State == gwStale
+	var missing []usageRecord
+	tracker.mu.RLock()
+	if haveFigure && gatewayCost.Rows > 0 && gatewayCost.Oldest > 0 {
+		missing = repliesBefore(tracker.records, time.Unix(gatewayCost.Oldest, 0))
+	}
+	needEstimate := tracker.nonAnthropicSeen && !haveFigure
+	tracker.mu.RUnlock()
+	gatewayCost.Incomplete = len(missing) > 0
+
+	estimate := map[string]any{"state": gwNone, "usd": 0.0}
+	if needEstimate || gatewayCost.Incomplete {
+		if private {
+			tracker.gw.refreshPricesAsync(time.Now(), gatewayPrices)
+		}
+		prices := tracker.gw.priceList()
+		if usd, ok := estimateCost(prices, missing); ok {
+			gatewayCost.EstimatedUSD = usd
+		}
+		if needEstimate {
+			tracker.mu.RLock()
+			usd, ok := estimateCost(prices, ownReplies(tracker.records))
+			tracker.mu.RUnlock()
+			if ok {
+				estimate = map[string]any{"state": gwOK, "usd": usd}
+			}
+		}
+	}
 
 	tracker.mu.RLock()
 	usage := tracker.usage
@@ -413,6 +488,7 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 		"non_anthropic_seen":        nonAnthropicSeen,
 		"models_seen":               modelsSeen,
 		"gateway_cost":              gatewayCost,
+		"estimate":                  estimate,
 		"cache_ttl_seconds":         cacheTTL,
 		"subagents_running":         subRunning,
 		"subagents_total":           subTotal,
@@ -427,8 +503,21 @@ func serveTokens(w http.ResponseWriter, r *http.Request, private bool) {
 	})
 }
 
-func gatewaySpend(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
-	return fetchGatewaySpend(newGatewayClient(proxy), base, key, sessionID, from, to)
+// gatewaySpendFor looks up the session whose transcript is at path.
+func gatewaySpendFor(path string, active spans, gw *gatewayState) spendFetcher {
+	return func(base, key, proxy, sessionID string, from, to time.Time) (float64, int, error) {
+		client := newGatewayClient(proxy)
+		defer client.CloseIdleConnections()
+		store := spendStore{dir: spendDir(daemon.config.PIDFile), transcript: path,
+			found: func(oldest time.Time) { gw.setOldest(base, oldest) }}
+		return fetchGatewaySpend(client, store, base, key, sessionID, from, to, active)
+	}
+}
+
+func gatewayPrices(base, key, proxy string) (modelPrices, error) {
+	client := newGatewayClient(proxy)
+	defer client.CloseIdleConnections()
+	return fetchModelPrices(client, base, key)
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
@@ -625,6 +714,14 @@ func (t *SessionTracker) parseFile() error {
 // applyLine adds one transcript line to the session. Subagent lines count towards
 // the totals only: the cache events and countdown describe the main conversation.
 func (t *SessionTracker) applyLine(line string, sub bool) {
+	// A time ahead of this clock is not the session working (a tool result can
+	// carry any date), and must not move a saved checkpoint past rows to come.
+	if at, ok := lineTime(line); ok && at.Before(time.Now().Add(5*time.Minute)) {
+		t.mu.Lock()
+		t.active = t.active.add(at)
+		t.mu.Unlock()
+	}
+
 	if !strings.Contains(line, `"usage"`) {
 		return
 	}
@@ -716,6 +813,16 @@ func (t *SessionTracker) applyLine(line string, sub bool) {
 			t.lastModel = info
 		}
 		t.modelsSeen[info.Real] = true
+		count := func(key string) int64 {
+			v, _ := usage[key].(float64)
+			return int64(v)
+		}
+		if r := (usageRecord{model: strings.TrimSuffix(info.Real, contextSuffix), at: lineTimestamp,
+			input: count("input_tokens"), output: count("output_tokens"), read: cacheRead,
+			write5m: max(0, cacheCreate-tier1h), write1h: tier1h,
+			copied: copiedLine(data, sessionIDFromPath(t.path))}); r.input+r.output+r.read+r.write5m+r.write1h > 0 {
+			t.records = append(t.records, r)
+		}
 		if !info.Anthropic {
 			t.nonAnthropicSeen = true
 		}
